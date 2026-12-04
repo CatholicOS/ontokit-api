@@ -390,3 +390,38 @@ def test_revise_preserves_ai_edited_changed_literal_and_pending_mark_history(
     assert payload["change"]["before"] == old["before"]
     assert _marks(client)[old["change_id"]]["superseded_by"] == payload["change"]["change_id"]
     model.chat.assert_awaited_once()
+
+
+def test_revise_will_not_commit_to_the_default_branch(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+    proposals: Session,
+    model: MagicMock,
+) -> None:
+    _seed(proposals, "Contrato")
+    proposal = proposals.scalars(select(AIProposedStatement)).one()
+    proposal.branch = "main"
+    proposals.commit()
+    git.create_branch(PROJECT_ID, "baseline", "main")
+    commit = git.commit_changes(
+        project_id=PROJECT_ID,
+        ontology_content=DRAFT,
+        filename="ontology.ttl",
+        message="Proposals on the default branch",
+        branch_name="main",
+    )
+    client, _ = authed_client
+    listing = _listing(client, base="baseline", head="main")
+    response = client.post(
+        REVISE,
+        json={
+            **_target(listing),
+            "base": "baseline",
+            "head": "main",
+            "change_id": _item(listing, "es")["change_id"],
+        },
+    )
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["code"] == "not_revisable"
+    model.chat.assert_not_awaited()
+    assert git.get_repository(PROJECT_ID).get_branch_commit_hash("main") == commit.hash

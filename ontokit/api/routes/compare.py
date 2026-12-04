@@ -1233,6 +1233,15 @@ async def revise_change(
     comparison = await _decision_target(project_id, db, git, user, request)
     if not comparison.head_is_branch:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The head must be a branch")
+    default_branch = await asyncio.to_thread(git.get_default_branch, project_id)
+    if request.head in {default_branch, request.base}:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            {
+                "code": "not_revisable",
+                "message": "The head must be a separate review branch.",
+            },
+        )
     item = next((item for item in comparison.items if item.change_id == request.change_id), None)
     if item is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "The change is absent from this comparison")
