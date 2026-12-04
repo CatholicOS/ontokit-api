@@ -705,3 +705,33 @@ def test_stored_decisions_can_be_paged_in_stable_id_order(
     second = client.get(DECISIONS, params={**params, "cursor": first["next_cursor"]}).json()
     assert [i["change_id"] for i in second["items"]] == ids[2:]
     assert second["next_cursor"] is None
+
+
+@pytest.mark.usefixtures("project", "store")
+def test_edits_reject_an_invalid_datatype_lexical_form(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+    store: Session,
+) -> None:
+    git.commit_changes(
+        project_id=PROJECT_ID,
+        ontology_content=DRAFT
+        + b':Party :rating "2"^^<http://www.w3.org/2001/XMLSchema#integer> .',
+        filename="ontology.ttl",
+        message="Add an integer annotation",
+        branch_name="draft",
+    )
+    client, _ = authed_client
+    listing = _listing(client)
+    item = next(i for i in listing["items"] if i["property"].endswith("#rating"))
+    response = client.put(
+        DECISIONS,
+        json={
+            **_target(listing),
+            "decisions": [
+                {"change_id": item["change_id"], "decision": "accepted", "edited_value": "unknown"}
+            ],
+        },
+    )
+    assert response.status_code == 422
+    assert list(store.scalars(select(CompareDecision))) == []

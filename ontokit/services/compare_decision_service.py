@@ -13,7 +13,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontokit.models.compare_decision import CompareDecision
-from ontokit.services.compare_service import ChangeValue, CompareItem, DecisionMark
+from ontokit.services.compare_service import ChangeValue, CompareItem, DecisionMark, rdf_literal
 
 # Rows per upsert statement: 10 columns each stays far below asyncpg's
 # 32,767-parameter limit.
@@ -46,7 +46,10 @@ def _edited(item: CompareItem, text: str) -> ChangeValue:
     after = item.after
     if item.change_type not in _EDITABLE_TYPES or after is None or after.kind != "literal":
         raise DecisionError(f"Change {item.change_id} has no literal value to edit")
-    return ChangeValue("literal", text, after.language, after.datatype)
+    value = ChangeValue("literal", text, after.language, after.datatype)
+    if rdf_literal(value).ill_typed:
+        raise DecisionError(f"Change {item.change_id} has an invalid value for {after.datatype}")
+    return value
 
 
 def _value_json(value: ChangeValue | None) -> dict[str, Any] | None:

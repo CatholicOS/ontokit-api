@@ -828,12 +828,9 @@ def _statement(item: CompareItem, value: ChangeValue) -> _Statement:
     )
 
 
-def _literal(value: ChangeValue) -> RDFLiteral:
-    if value.language:
-        return RDFLiteral(value.value, lang=value.language)
-    if value.datatype:
-        return RDFLiteral(value.value, datatype=URIRef(value.datatype))
-    return RDFLiteral(value.value)
+def rdf_literal(value: ChangeValue) -> RDFLiteral:
+    datatype = URIRef(value.datatype) if value.datatype else None
+    return RDFLiteral(value.value, lang=value.language, datatype=datatype, normalize=False)
 
 
 def _retained_blank_nodes(
@@ -889,7 +886,7 @@ def apply_accepted(base: Graph, head: Graph, accepted: Sequence[CompareItem]) ->
         edited = item.decision.edited_value if item.decision else None
         if edited is not None:
             subject, predicate = URIRef(item.entity.iri), URIRef(item.property)
-            result.add((subject, predicate, _literal(edited)))
+            result.add((subject, predicate, rdf_literal(edited)))
             continue
         if item.after is None:
             continue
