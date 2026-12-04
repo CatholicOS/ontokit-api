@@ -365,3 +365,100 @@ def test_draft_intake_cache_serves_subtree_without_recomputing(
         )
     assert response.status_code == 200, response.text
     assert response.json()["total"] == 4
+
+
+@pytest.mark.usefixtures("project_service", "origins")
+def test_review_tree_locate_and_next_routes(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+) -> None:
+    git.commit_changes(
+        project_id=PROJECT_ID,
+        ontology_content=DRAFT + b":Lease rdfs:subClassOf :Party .",
+        filename="ontology.ttl",
+        message="Lease has two parents",
+        branch_name="draft",
+    )
+    client, _ = authed_client
+    params = {"base": "main", "head": "draft"}
+    ns = "http://example.org/onto#"
+    roots = client.get(f"{URL}/tree", params={**params, "entity": ns + "Lease"})
+    assert roots.status_code == 200, roots.text
+    assert roots.json()["parent"] is None
+    assert [node["counts"]["matching"] for node in roots.json()["nodes"]] == [4, 4]
+    assert roots.json()["unplaced"] == {"matching": 0, "undecided": 0}
+    level = client.get(f"{URL}/tree", params={**params, "parent": ns + "Contract"})
+    assert level.status_code == 200, level.text
+    assert level.json()["nodes"][0]["status"] == "added"
+    assert "unplaced" not in level.json()
+    located = client.get(f"{URL}/locate", params={**params, "entity": ns + "Lease"})
+    assert located.status_code == 200, located.text
+    assert located.json()["paths"] == [
+        [ns + "Contract", ns + "Lease"],
+        [ns + "Party", ns + "Lease"],
+    ]
+    assert (
+        client.get(f"{URL}/locate", params={**params, "entity": ns + "Unknown"}).status_code == 404
+    )
+    assert client.get(f"{URL}/tree", params={**params, "parent": ns + "Unknown"}).status_code == 404
+    first = client.get(
+        f"{URL}/next", params={**params, "subtree": ns + "Contract", "language": "ES"}
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["path"] == [ns + "Contract"]
+    assert first.json()["change"]["after"]["value"] == "Contrato"
+    last = client.get(
+        f"{URL}/next",
+        params={
+            **params,
+            "subtree": ns + "Contract",
+            "language": "ES",
+            "after": first.json()["change"]["change_id"],
+        },
+    )
+    assert last.json() == {"change": None, "path": []}
+
+
+@pytest.mark.usefixtures("project_service", "git", "origins")
+def test_review_tree_counts_follow_the_compare_ledger_revision(
+    authed_client: tuple[TestClient, AsyncMock],
+) -> None:
+    from dataclasses import replace
+
+    from ontokit.services.compare_service import CompareItem, DecisionMark
+
+    client, db = authed_client
+    db.get_bind.return_value.dialect.name = "postgresql"
+    revision = 1
+
+    def apply_states(items: list[CompareItem], *_refs: object) -> list[CompareItem]:
+        if revision == 1:
+            return items
+        return [replace(item, decision=DecisionMark("accepted")) for item in items]
+
+    params = {"base": "main", "head": "draft", "entity": "http://example.org/onto#Lease"}
+    with (
+        patch(
+            "ontokit.api.routes.compare.CompareDecisionService.ledger_revision",
+            side_effect=lambda *_: revision,
+        ),
+        patch(
+            "ontokit.api.routes.compare.CompareDecisionService.apply_states",
+            side_effect=apply_states,
+        ) as overlay,
+    ):
+        first = client.get(f"{URL}/tree", params=params)
+        assert first.status_code == 200, first.text
+        assert first.json()["nodes"][0]["counts"]["undecided"] == 3
+        child_level = client.get(
+            f"{URL}/tree", params={**params, "parent": "http://example.org/onto#Contract"}
+        )
+        assert child_level.json()["nodes"][0]["counts"]["self_undecided"] == 3
+        overlay.assert_awaited_once()
+
+        revision = 2
+        updated = client.get(f"{URL}/tree", params=params)
+        assert updated.status_code == 200, updated.text
+        counts = updated.json()["nodes"][0]["counts"]
+        assert (counts["matching"], counts["undecided"]) == (3, 0)
+        assert overlay.await_count == 2

@@ -32,10 +32,13 @@ from ontokit.schemas.compare import (
     CompareFilterSet,
     CompareIRI,
     CompareItem,
+    CompareLocateResponse,
+    CompareNextResponse,
     CompareOrigin,
     ComparePullRequest,
     CompareResponse,
     CompareSummary,
+    CompareTreeResponse,
     CompareValue,
     DecisionClosureMark,
     DecisionFilter,
@@ -46,6 +49,7 @@ from ontokit.schemas.compare import (
     DecisionSetRequest,
     DecisionSetResponse,
     DecisionValue,
+    ReviewDirection,
     StoredDecision,
 )
 from ontokit.schemas.pull_request import PRCreate
@@ -64,6 +68,7 @@ from ontokit.services.compare_service import (
     CompareHierarchy,
     CompareResult,
     CompareTooLarge,
+    HierarchyKind,
     InvalidCompareCursor,
     StaleCompareCursor,
     apply_accepted,
@@ -79,6 +84,7 @@ from ontokit.services.compare_service import (
 from ontokit.services.compare_service import (
     CompareSummary as CompareSummaryData,
 )
+from ontokit.services.compare_tree_service import ReviewHierarchy, ReviewTree, review_tree
 from ontokit.services.ontology import FORMAT_MAP
 from ontokit.services.project_service import get_project_service
 from ontokit.services.pull_request_service import get_pull_request_service
@@ -162,6 +168,7 @@ class _Comparison:
     base_is_branch: bool = False
     page_summary: CompareSummaryData | None = None
     hierarchy: CompareHierarchy = field(default_factory=CompareHierarchy)
+    review_cache_key: tuple[str, ...] | None = None
 
 
 async def _comparison(
@@ -204,6 +211,7 @@ async def _comparison(
                 cached.items,
                 page_summary=cached.page_summary,
                 hierarchy=cached.hierarchy,
+                review_cache_key=(*page_key, str(revision)),
             )
 
     try:
@@ -237,7 +245,12 @@ async def _comparison(
             ),
         )
         return _Comparison(
-            base_sha, head_sha, items, page_summary=page_summary, hierarchy=result.hierarchy
+            base_sha,
+            head_sha,
+            items,
+            page_summary=page_summary,
+            hierarchy=result.hierarchy,
+            review_cache_key=(*page_key, str(revision)),
         )
     return _Comparison(
         base_sha,
@@ -355,6 +368,183 @@ async def compare_refs(
     return Response(content=content, media_type="application/json")
 
 
+def _review_tree_filters(
+    change_type: Annotated[
+        list[CompareChangeType] | None, Query(max_length=_MAX_FILTER_VALUES)
+    ] = None,
+    language: Annotated[list[_FilterText] | None, Query(max_length=_MAX_FILTER_VALUES)] = None,
+    origin: Annotated[list[CompareOrigin] | None, Query(max_length=3)] = None,
+    entity_type: Annotated[list[_FilterText] | None, Query(max_length=_MAX_FILTER_VALUES)] = None,
+    decision: Annotated[list[DecisionFilter] | None, Query(max_length=4)] = None,
+    entity: Annotated[list[CompareIRI] | None, Query(max_length=_MAX_FILTER_VALUES)] = None,
+    subtree: Annotated[CompareIRI | None, Query()] = None,
+) -> CompareFilterSet:
+    return CompareFilterSet(
+        change_type=change_type or [],
+        language=language or [],
+        origin=origin or [],
+        entity_type=entity_type or [],
+        decision=decision or [],
+        entity=entity or [],
+        subtree=subtree,
+    )
+
+
+async def _review_comparison(
+    project_id: UUID,
+    db: AsyncSession,
+    git: GitRepositoryService,
+    user: CurrentUser | None,
+    base: str,
+    head: str,
+) -> _Comparison:
+    page_snapshot = db.get_bind().dialect.name == "postgresql"
+    if page_snapshot:
+        # The ledger generation and lightweight marks come from the same snapshot.
+        await db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+    return await _comparison(project_id, db, git, user, base, head, page_snapshot=page_snapshot)
+
+
+def _build_review_filters(
+    wanted: CompareFilterSet,
+    hierarchy: CompareHierarchy,
+    *,
+    undecided_default: bool = False,
+) -> CompareFilters:
+    return CompareFilters(
+        change_type=wanted.change_type,
+        language=[value.lower() for value in wanted.language],
+        origin=wanted.origin,
+        entity_type=wanted.entity_type,
+        decision=wanted.decision or ((UNDECIDED,) if undecided_default else ()),
+        entity=wanted.entity,
+        subtree=wanted.subtree,
+        hierarchy=hierarchy,
+    )
+
+
+async def _review_tree(
+    project_id: UUID,
+    db: AsyncSession,
+    base: str,
+    head: str,
+    comparison: _Comparison,
+    wanted: CompareFilterSet,
+    kind: HierarchyKind,
+    *,
+    undecided_default: bool = False,
+) -> ReviewTree:
+    items = comparison.items
+    if comparison.review_cache_key is None:
+        items = await _marked_items(db, project_id, base, head, comparison)
+    filters = _build_review_filters(
+        wanted, comparison.hierarchy, undecided_default=undecided_default
+    )
+    return await asyncio.to_thread(
+        review_tree, comparison.review_cache_key, comparison.hierarchy, items, kind, filters
+    )
+
+
+def _review_json(
+    body: CompareTreeResponse | CompareLocateResponse | CompareNextResponse,
+) -> Response:
+    content = body.model_dump_json(exclude_unset=True).encode()
+    if len(content) > MAX_COMPARE_RESPONSE_BYTES:
+        raise HTTPException(
+            status.HTTP_413_CONTENT_TOO_LARGE,
+            "The review response exceeds 8 MiB.",
+        )
+    return Response(content=content, media_type="application/json")
+
+
+@router.get(
+    "/{project_id}/compare/tree",
+    response_model=CompareTreeResponse,
+    response_model_exclude_unset=True,
+)
+async def compare_tree_level(
+    project_id: UUID,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    git: Annotated[GitRepositoryService, Depends(get_git)],
+    user: OptionalUser,
+    base: Annotated[_Ref, Query()],
+    head: Annotated[_Ref, Query()],
+    filters: Annotated[CompareFilterSet, Depends(_review_tree_filters)],
+    kind: Annotated[HierarchyKind, Query()] = "class",
+    parent: Annotated[CompareIRI | None, Query()] = None,
+) -> Response:
+    comparison = await _review_comparison(project_id, db, git, user, base, head)
+    if parent is not None and (kind, parent) not in comparison.hierarchy.nodes:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Unknown review tree parent")
+    tree = await _review_tree(project_id, db, base, head, comparison, filters, kind)
+    nodes = await asyncio.to_thread(tree.level, parent)
+    if parent is None:
+        return _review_json(
+            CompareTreeResponse(
+                base_sha=comparison.base_sha,
+                head_sha=comparison.head_sha,
+                parent=None,
+                nodes=nodes,
+                unplaced=tree.unplaced,
+            )
+        )
+    return _review_json(
+        CompareTreeResponse(
+            base_sha=comparison.base_sha, head_sha=comparison.head_sha, parent=parent, nodes=nodes
+        )
+    )
+
+
+@router.get("/{project_id}/compare/locate", response_model=CompareLocateResponse)
+async def locate_compare_entity(
+    project_id: UUID,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    git: Annotated[GitRepositoryService, Depends(get_git)],
+    user: OptionalUser,
+    base: Annotated[_Ref, Query()],
+    head: Annotated[_Ref, Query()],
+    entity: Annotated[CompareIRI, Query()],
+    kind: Annotated[HierarchyKind, Query()] = "class",
+) -> Response:
+    comparison = await _review_comparison(project_id, db, git, user, base, head)
+    if (kind, entity) not in comparison.hierarchy.nodes:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Unknown review tree entity")
+
+    def locate() -> list[list[str]]:
+        return ReviewHierarchy(comparison.hierarchy, kind).locate(entity)
+
+    return _review_json(CompareLocateResponse(paths=await asyncio.to_thread(locate)))
+
+
+@router.get("/{project_id}/compare/next", response_model=CompareNextResponse)
+async def next_compare_change(
+    project_id: UUID,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    git: Annotated[GitRepositoryService, Depends(get_git)],
+    user: OptionalUser,
+    base: Annotated[_Ref, Query()],
+    head: Annotated[_Ref, Query()],
+    filters: Annotated[CompareFilterSet, Depends(_review_tree_filters)],
+    kind: Annotated[HierarchyKind, Query()] = "class",
+    after: Annotated[str | None, Query(min_length=1, max_length=32, pattern=r"^[0-9a-f]+$")] = None,
+    direction: Annotated[ReviewDirection, Query()] = "next",
+) -> Response:
+    comparison = await _review_comparison(project_id, db, git, user, base, head)
+    tree = await _review_tree(
+        project_id, db, base, head, comparison, filters, kind, undecided_default=True
+    )
+    item, path = await asyncio.to_thread(tree.step, after, direction)
+    if item is not None and item.decision is not None and comparison.review_cache_key is not None:
+        decisions = CompareDecisionService(db)
+        marks = await decisions.load(project_id, base, head, change_ids=[item.change_id])
+        (item,) = decisions.apply([item], marks, comparison.base_sha, comparison.head_sha)
+    return _review_json(
+        CompareNextResponse(
+            change=CompareItem.model_validate(item) if item is not None else None, path=path
+        )
+    )
+
+
 async def _decision_target(
     project_id: UUID,
     db: AsyncSession,
@@ -449,16 +639,7 @@ def _scoped_inputs(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
             "Overwrite requires a decision filter including accepted or rejected",
         )
-    filters = CompareFilters(
-        change_type=wanted.change_type,
-        language=[value.lower() for value in wanted.language],
-        origin=wanted.origin,
-        entity_type=wanted.entity_type,
-        decision=wanted.decision or (UNDECIDED,),
-        entity=wanted.entity,
-        subtree=wanted.subtree,
-        hierarchy=hierarchy,
-    )
+    filters = _build_review_filters(wanted, hierarchy, undecided_default=True)
     return [
         DecisionInput(item.change_id, decision, None, comment)
         for item in items

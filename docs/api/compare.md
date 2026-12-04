@@ -111,6 +111,18 @@ Preview and both decision writes need editor or above. `base_sha` and `head_sha`
 
 With a `decision` filter, offset cursors can skip or repeat items when marks change between pages. Reload from the first page after deciding.
 
+## Tree
+
+All three routes use the same project read access, `base` and `head` refs as `GET /compare`. Their `kind` is `class` by default or `property` for the subproperty hierarchy.
+
+- **`GET /compare/tree`** takes the compare filters and an optional `parent` IRI. It returns `{base_sha, head_sha, parent, nodes, unplaced?}`. Omit `parent` to list roots. A parent outside the chosen hierarchy returns 404.
+- **`GET /compare/locate`** takes one `entity` IRI and returns `{paths}`. It returns up to ten root-to-entity IRI paths, preferring head-side parent links, or 404 if the entity is absent from the chosen hierarchy.
+- **`GET /compare/next`** takes the compare filters, optional `after` change ID, and `direction` (`next` by default or `prev`). It returns `{change, path}` in depth-first, label-sorted tree order, with each entity's changes in the usual compare order. When the `decision` filter is omitted, it selects undecided changes, including pending marks. An anchor remains valid when its decision changes. Without an anchor, next starts at the first match and prev at the last. At either end or with an unknown anchor, it returns `{change: null, path: []}`.
+
+A tree node has `iri`, `label`, `entity_type`, `status` (`added`, `removed`, `changed`, `moved`, `moved_from`, or `unchanged`), `moved_from` and `moved_to` IRI lists, `has_children`, and `counts`. The counts are `matching` and `undecided` for the subtree and `self_matching` and `self_undecided` for the row. The response shows only rows with matching changes in their subtree and counts a shared descendant once per subtree. A removed entity uses its base parent links. A move ghost under an old parent holds both structural changes and has no children. Changes to other fields follow the moved entity under its head parents. An empty parent list is represented by `[]`.
+
+At the roots only, `unplaced` holds `matching` and `undecided` counts for anonymous axioms and other changes with no class or property placement. Individuals use the List view's entity-type filter.
+
 ## Apply accepted changes
 
 `POST /api/v1/projects/{project_id}/compare/apply` takes `{base, head, base_sha, head_sha, title?, description?}` and returns 201 with `{branch, commit_sha, applied, pull_request_number, pull_request_id}`.
