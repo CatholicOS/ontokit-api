@@ -70,4 +70,4 @@ def test_alembic_has_one_current_head() -> None:
     config = Config()
     config.set_main_option("script_location", str(ROOT / "alembic"))
 
-    assert ScriptDirectory.from_config(config).get_heads() == ["d1e2c3i4s5n6"]
+    assert ScriptDirectory.from_config(config).get_heads() == ["b3d5f7a9c1e3"]

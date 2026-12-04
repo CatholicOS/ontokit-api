@@ -12,7 +12,7 @@ from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import Select, create_engine, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
@@ -99,7 +99,14 @@ def store(authed_client: tuple[TestClient, AsyncMock]) -> Iterator[Session]:
                 return []
             return db.scalars(statement, *args, **kwargs)
 
-        mock_session.execute.side_effect = db.execute
+        def execute(statement, *args, **kwargs):  # type: ignore[no-untyped-def]
+            if isinstance(statement, Select):
+                froms = {f.name for f in statement.get_final_froms() if hasattr(f, "name")}
+                if "ai_proposed_statements" in froms:
+                    return []
+            return db.execute(statement, *args, **kwargs)
+
+        mock_session.execute.side_effect = execute
         mock_session.scalars = AsyncMock(side_effect=scalars)
         mock_session.get_bind = MagicMock(return_value=db.get_bind())
         mock_session.commit.side_effect = db.commit
@@ -327,7 +334,13 @@ async def _no_lock(*_args: object) -> AsyncIterator[None]:
 
 @pytest.fixture
 def pull_requests() -> Iterator[AsyncMock]:
-    create = AsyncMock(return_value=(MagicMock(pr_number=12, id=UUID(int=7)), MagicMock()))
+    async def claim(_project_id, request, _user, **_kwargs):  # type: ignore[no-untyped-def]
+        return (
+            MagicMock(pr_number=12, id=UUID(int=7), source_branch=request.source_branch),
+            MagicMock(),
+        )
+
+    create = AsyncMock(side_effect=claim)
     with (
         patch("ontokit.api.routes.compare.get_pull_request_service") as factory,
         patch("ontokit.api.routes.compare.pull_request_write_locks", _no_lock),
@@ -545,7 +558,7 @@ def test_apply_keeps_branch_after_pr_claim_if_finalization_fails(
     async def claim(*args, **_kwargs):  # type: ignore[no-untyped-def]
         request = args[1]
         assert request.source_branch in {branch.name for branch in git.list_branches(PROJECT_ID)}
-        await db.commit()
+        claimed.source_branch = request.source_branch
         return claimed, project_row
 
     claim_mock = AsyncMock(side_effect=claim)

@@ -112,6 +112,12 @@ class PullRequest(Base):
     base_commit_hash: Mapped[str | None] = mapped_column(String(40), nullable=True)
     head_commit_hash: Mapped[str | None] = mapped_column(String(40), nullable=True)
 
+    # The latest snapshot materialized on a compare-generated review branch.
+    compare_head_ref: Mapped[str | None] = mapped_column(String(255))
+    compare_snapshot: Mapped[str | None] = mapped_column(String(64))
+    compare_commit_sha: Mapped[str | None] = mapped_column(String(40))
+    compare_applied: Mapped[int | None] = mapped_column(Integer)
+
     # Timestamps
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime | None] = mapped_column(
@@ -140,6 +146,15 @@ class PullRequest(Base):
             unique=True,
             postgresql_where=text("status = 'open'"),
             sqlite_where=text("status = 'open'"),
+        ),
+        Index(
+            "ix_pull_requests_compare_pair",
+            "project_id",
+            "target_branch",
+            "compare_head_ref",
+            "pr_number",
+            postgresql_where=text("compare_head_ref IS NOT NULL"),
+            sqlite_where=text("compare_head_ref IS NOT NULL"),
         ),
     )
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 from dataclasses import dataclass
@@ -12,12 +14,16 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import StringConstraints
 from rdflib import Graph
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontokit.core.auth import CurrentUser, OptionalUser, RequiredUser
 from ontokit.core.database import get_db
 from ontokit.core.limits import MAX_TURTLE_PAYLOAD_BYTES
 from ontokit.git import GitRepositoryService, get_git_service, serialize_deterministic
+from ontokit.git.bare_repository import BranchHeadMismatchError
+from ontokit.models.compare_decision import CompareDecision
+from ontokit.models.pull_request import PRStatus, PullRequest
 from ontokit.schemas.compare import (
     ApplyRequest,
     ApplyResponse,
@@ -25,6 +31,7 @@ from ontokit.schemas.compare import (
     CompareChangeType,
     CompareItem,
     CompareOrigin,
+    ComparePullRequest,
     CompareResponse,
     CompareSummary,
     CompareValue,
@@ -53,9 +60,13 @@ from ontokit.services.compare_service import (
     compare_cache,
     compare_graphs,
     page_items,
+    summarize,
 )
 from ontokit.services.compare_service import (
     CompareItem as CompareItemData,
+)
+from ontokit.services.compare_service import (
+    CompareSummary as CompareSummaryData,
 )
 from ontokit.services.ontology import FORMAT_MAP
 from ontokit.services.project_service import get_project_service
@@ -138,6 +149,7 @@ class _Comparison:
     items: list[CompareItemData]
     filename: str = ""
     base_is_branch: bool = False
+    page_summary: CompareSummaryData | None = None
 
 
 async def _comparison(
@@ -149,6 +161,7 @@ async def _comparison(
     head: str,
     *,
     require_editor: bool = False,
+    page_snapshot: bool = False,
 ) -> _Comparison:
     """Check access, resolve both refs, and return the origin-tagged items."""
     project = await get_project_service(db).get(project_id, user)
@@ -165,6 +178,15 @@ async def _comparison(
         )
     except ValueError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+
+    head_branch = head if head_is_branch else None
+    decisions = CompareDecisionService(db)
+    revision = await decisions.ledger_revision(project_id) if page_snapshot else None
+    page_key = (str(project_id), filename, base_sha, head_sha, base, head, head_branch or "")
+    if revision is not None:
+        cached = compare_cache.get(page_key)
+        if cached is not None and cached.ledger_revision == revision:
+            return _Comparison(base_sha, head_sha, cached.items, page_summary=cached.page_summary)
 
     try:
         async with _compute_slots:
@@ -183,9 +205,14 @@ async def _comparison(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "The ontology could not be parsed at one ref"
         ) from exc
 
-    items = await StatementOriginService(db).tag(
-        project_id, result, head_branch=head if head_is_branch else None
-    )
+    items = await StatementOriginService(db).tag(project_id, result, head_branch=head_branch)
+    if revision is not None:
+        items = await decisions.apply_states(items, project_id, base, head)
+        page_summary = summarize(items)
+        compare_cache.put(
+            page_key, CompareResult(items, ledger_revision=revision, page_summary=page_summary)
+        )
+        return _Comparison(base_sha, head_sha, items, page_summary=page_summary)
     return _Comparison(
         base_sha,
         head_sha,
@@ -224,11 +251,19 @@ async def compare_refs(
     A cursor is bound to the commits and filters it was issued for. A moved
     ref or a changed origin or decision filter result requires a fresh page.
     """
-    comparison = await _comparison(project_id, db, git, user, base, head)
-    marks = await CompareDecisionService(db).load(project_id, base, head)
-    items = CompareDecisionService.apply(
-        comparison.items, marks, comparison.base_sha, comparison.head_sha
+    page_snapshot = db.get_bind().dialect.name == "postgresql"
+    if page_snapshot:
+        # The revision, overlay, and full page marks must share a snapshot.
+        # Otherwise a commit between those reads could cache mismatched counts.
+        await db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+    comparison = await _comparison(
+        project_id, db, git, user, base, head, page_snapshot=page_snapshot
     )
+    decisions = CompareDecisionService(db)
+    items = comparison.items
+    if not page_snapshot:
+        marks = await decisions.load(project_id, base, head)
+        items = decisions.apply(items, marks, comparison.base_sha, comparison.head_sha)
 
     filters = CompareFilters(
         change_type=change_type or (),
@@ -245,18 +280,36 @@ async def compare_refs(
             filters=filters,
             limit=limit,
             cursor=cursor,
+            summary=comparison.page_summary,
         )
     except StaleCompareCursor as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     except InvalidCompareCursor as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
 
+    if page_snapshot:
+        marks = await decisions.load(
+            project_id,
+            base,
+            head,
+            change_ids=[item.change_id for item in page.items if item.decision],
+        )
+        page.items = decisions.apply(page.items, marks, comparison.base_sha, comparison.head_sha)
+    pull_request = await _find_apply_request(db, project_id, base, head)
+    summary = CompareSummary.model_validate(page.summary)
+    if pull_request is not None:
+        summary.pull_request = ComparePullRequest(
+            id=str(pull_request.id),
+            number=pull_request.pr_number,
+            branch=pull_request.source_branch,
+            status=PRStatus(pull_request.status),
+        )
     response = CompareResponse(
         base=base,
         head=head,
         base_sha=comparison.base_sha,
         head_sha=comparison.head_sha,
-        summary=CompareSummary.model_validate(page.summary),
+        summary=summary,
         total=page.total,
         items=[CompareItem.model_validate(item) for item in page.items],
         next_cursor=page.next_cursor,
@@ -461,26 +514,76 @@ def _build_review(
     return serialize_deterministic(apply_accepted(base_graph, head_graph, accepted)).encode()
 
 
+async def _find_apply_request(
+    db: AsyncSession,
+    project_id: UUID,
+    base: str,
+    head: str,
+    *,
+    for_update: bool = False,
+) -> PullRequest | None:
+    query = (
+        select(PullRequest)
+        .where(
+            PullRequest.project_id == project_id,
+            PullRequest.target_branch == base,
+            PullRequest.compare_head_ref == head,
+        )
+        .order_by(PullRequest.pr_number.desc())
+        .limit(1)
+    )
+    if for_update:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    return next(iter(await db.scalars(query)), None)
+
+
+def _decision_snapshot(comparison: _Comparison, marks: list[CompareDecision]) -> str:
+    """Hash semantic marks on the current diff, independently of write timestamps."""
+    present = {item.change_id for item in comparison.items}
+    digest = hashlib.sha256()
+    digest.update(f"{comparison.base_sha}:{comparison.head_sha}\n".encode())
+    for mark in sorted(marks, key=lambda row: row.change_id):
+        if mark.change_id in present:
+            value = (
+                mark.change_id,
+                mark.base_sha,
+                mark.head_sha,
+                mark.decision,
+                mark.edited_value,
+                mark.comment,
+            )
+            digest.update(json.dumps(value, sort_keys=True).encode())
+            digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def _apply_response(pr: PullRequest, *, already_existed: bool) -> ApplyResponse:
+    assert pr.compare_commit_sha is not None and pr.compare_applied is not None
+    return ApplyResponse(
+        branch=pr.source_branch,
+        commit_sha=pr.compare_commit_sha,
+        applied=pr.compare_applied,
+        pull_request_number=pr.pr_number,
+        pull_request_id=str(pr.id),
+        already_existed=already_existed,
+    )
+
+
 @router.post(
     "/{project_id}/compare/apply",
     response_model=ApplyResponse,
     status_code=status.HTTP_201_CREATED,
+    responses={200: {"model": ApplyResponse, "description": "Existing pull request"}},
 )
 async def apply_accepted_changes(
     project_id: UUID,
     request: ApplyRequest,
+    response: Response,
     db: Annotated[AsyncSession, Depends(get_db)],
     git: Annotated[GitRepositoryService, Depends(get_git)],
     user: RequiredUser,
 ) -> ApplyResponse:
-    """Open a pull request into ``base`` that holds only the accepted changes.
-
-    The base commit gets every accepted change (with the reviewer's edits) and
-    nothing else, is committed to a new ``review/`` branch, and goes through
-    the normal pull request and merge path. Rejected, pending, and undecided
-    changes stay out. Every accepted change that needs a new entity must have
-    that entity's ``entity_added`` accepted too.
-    """
+    """Materialize accepted changes on a new or existing review pull request."""
     comparison = await _decision_target(project_id, db, git, user, request)
     if not comparison.base_is_branch:
         raise HTTPException(
@@ -517,87 +620,137 @@ async def apply_accepted_changes(
             },
         )
 
-    try:
-        content = await asyncio.to_thread(_build_review, git, project_id, comparison, accepted)
-    except ApplyError as exc:
-        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
-
-    branch = f"review/{_slug(request.head)}-{uuid4().hex[:8]}"
+    snapshot = _decision_snapshot(comparison, marks)
+    new_branch = f"review/{_slug(request.head)}-{uuid4().hex[:8]}"
     count = len(accepted)
-    author_name, author_email = await resolve_commit_author(db, user)
-    pr_create = PRCreate(
-        title=request.title or f"Accepted changes from {request.head}",
-        description=request.description
-        or (
-            f"Applies {count} accepted changes from `{request.head}` "
-            f"(reviewed at {comparison.head_sha[:12]}) to `{request.base}`."
-        ),
-        source_branch=branch,
-        target_branch=request.base,
-    )
     service = get_pull_request_service(db)
-    async with pull_request_write_locks(db, project_id, {request.base, request.head, branch}):
-        await _require_current_refs(git, project_id, request.base, request.head, comparison)
-        current_marks = await CompareDecisionService(db).load(
-            project_id, request.base, request.head
-        )
-        current_items = CompareDecisionService.apply(
-            comparison.items, current_marks, comparison.base_sha, comparison.head_sha
-        )
-        if [
-            i for i in current_items if i.decision and i.decision.decision == "accepted"
-        ] != accepted:
-            raise HTTPException(
-                status.HTTP_409_CONFLICT, "The accepted decisions changed during apply"
+    branches = {request.base, request.head, new_branch}
+    # Find the existing review branch under the project allocation lock, then
+    # acquire all affected branch locks in the normal sorted order.
+    async with pull_request_write_locks(db, project_id, set()):
+        existing = await _find_apply_request(db, project_id, request.base, request.head)
+        if existing is not None:
+            branches.add(existing.source_branch)
+        async with branch_write_locks(db, project_id, branches):
+            await _require_current_refs(git, project_id, request.base, request.head, comparison)
+            existing = await _find_apply_request(
+                db, project_id, request.base, request.head, for_update=True
             )
+            current_marks = await CompareDecisionService(db).load(
+                project_id, request.base, request.head
+            )
+            if _decision_snapshot(comparison, current_marks) != snapshot:
+                raise HTTPException(status.HTTP_409_CONFLICT, "The decisions changed during apply")
+            if existing is not None and existing.compare_snapshot == snapshot:
+                result = _apply_response(existing, already_existed=True)
+                await db.commit()
+                response.status_code = status.HTTP_200_OK
+                return result
 
-        created = False
-        try:
-            await asyncio.to_thread(git.create_branch, project_id, branch, comparison.base_sha)
-            created = True
-            commit = await asyncio.to_thread(
-                lambda: git.commit_changes(
-                    project_id=project_id,
-                    ontology_content=content,
-                    filename=comparison.filename,
-                    message=f"Apply {count} accepted changes from {request.head}",
-                    author_name=author_name,
-                    author_email=author_email,
-                    branch_name=branch,
-                    expected_head=comparison.base_sha,
+            try:
+                content = await asyncio.to_thread(
+                    _build_review, git, project_id, comparison, accepted
                 )
+            except ApplyError as exc:
+                raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+            await _require_current_refs(git, project_id, request.base, request.head, comparison)
+            current_marks = await CompareDecisionService(db).load(
+                project_id, request.base, request.head
             )
-        except Exception as exc:
-            await db.rollback()
-            if created:
-                await _drop_branch(git, project_id, branch)
-            logger.exception("Applying accepted changes failed for project %s", project_id)
-            raise HTTPException(
-                status.HTTP_503_SERVICE_UNAVAILABLE, "The review branch could not be created"
-            ) from exc
+            if _decision_snapshot(comparison, current_marks) != snapshot:
+                raise HTTPException(status.HTTP_409_CONFLICT, "The decisions changed during apply")
 
-        try:
-            pull_request, project = await service._claim_pull_request_already_locked(
-                project_id, pr_create, user
+            open_request = (
+                existing if existing is not None and existing.status == PRStatus.OPEN else None
             )
-        except Exception:
-            await db.rollback()
-            await _drop_branch(git, project_id, branch)
-            raise
-        result = ApplyResponse(
-            branch=branch,
-            commit_sha=commit.hash,
-            applied=count,
-            pull_request_number=pull_request.pr_number,
-            pull_request_id=str(pull_request.id),
-        )
+            branch = open_request.source_branch if open_request is not None else new_branch
+            prior_head = open_request.compare_commit_sha if open_request is not None else None
+            author_name, author_email = await resolve_commit_author(db, user)
+            description = (
+                f"Applies {count} accepted changes from `{request.head}` "
+                f"(reviewed at {comparison.head_sha[:12]}) to `{request.base}`."
+            )
+            pr_create = PRCreate(
+                title=request.title or f"Accepted changes from {request.head}",
+                description=request.description or description,
+                source_branch=branch,
+                target_branch=request.base,
+            )
+            created = False
+            commit_sha = None
+            try:
+                if open_request is None:
+                    await asyncio.to_thread(
+                        git.create_branch, project_id, branch, comparison.base_sha
+                    )
+                    created = True
+                commit = await asyncio.to_thread(
+                    lambda: git.commit_changes(
+                        project_id=project_id,
+                        ontology_content=content,
+                        filename=comparison.filename,
+                        message=f"Apply {count} accepted changes from {request.head}",
+                        author_name=author_name,
+                        author_email=author_email,
+                        branch_name=branch,
+                        expected_head=prior_head or comparison.base_sha,
+                        review_base=comparison.base_sha if open_request is not None else None,
+                    )
+                )
+                commit_sha = commit.hash
+                if open_request is not None:
+                    pull_request = open_request
+                    project = None
+                    if request.title is not None:
+                        pull_request.title = request.title
+                    if request.description is not None:
+                        pull_request.description = request.description
+                else:
+                    pull_request, project = await service._claim_pull_request_already_locked(
+                        project_id, pr_create, user, commit=False
+                    )
+                pull_request.compare_head_ref = request.head
+                pull_request.compare_snapshot = snapshot
+                pull_request.compare_commit_sha = commit_sha
+                pull_request.compare_applied = count
+                result = _apply_response(pull_request, already_existed=open_request is not None)
+                await db.commit()
+            except Exception as exc:
+                try:
+                    if created:
+                        await _drop_branch(git, project_id, branch)
+                    elif commit_sha is not None and prior_head is not None:
+                        restored = await asyncio.to_thread(
+                            git.restore_branch_head,
+                            project_id,
+                            branch,
+                            expected_head=commit_sha,
+                            target_head=prior_head,
+                        )
+                        if not restored:
+                            logger.critical("Could not restore review branch %s", branch)
+                finally:
+                    await db.rollback()
+                if isinstance(exc, BranchHeadMismatchError):
+                    raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+                if commit_sha is None:
+                    logger.exception("Applying accepted changes failed for project %s", project_id)
+                    raise HTTPException(
+                        status.HTTP_503_SERVICE_UNAVAILABLE,
+                        "The review branch could not be written",
+                    ) from exc
+                raise
 
     try:
-        await service._finalize_created_pull_request(
-            project_id, pr_create, user, project, pull_request
-        )
+        if project is not None:
+            await service._finalize_created_pull_request(
+                project_id, pr_create, user, project, pull_request
+            )
+        else:
+            response.status_code = status.HTTP_200_OK
+            await service._sync_pull_request_to_github(project_id, pull_request)
     except Exception:
-        logger.exception("Review PR %s was created but finalization failed", result.pull_request_id)
+        logger.exception("Could not finalize review PR %s", result.pull_request_id)
         await db.rollback()
     return result
 

@@ -56,7 +56,7 @@ Shared response shapes:
 
 Required query parameters are `base` and `head`. Optional parameters are `limit` (default 100, range 1–500), `cursor` (opaque, up to 512 characters), and repeatable `change_type`, `language`, `origin`, `entity_type`, and `decision`. Origin values are `human`, `ai` and `ai_edited`. `decision` accepts the three stored decisions and `undecided`. Languages match case-insensitively. The list caps are 50 for change type, language and entity type, three for origin and four for decision. Language and entity-type strings may contain up to 64 characters.
 
-- **200** · `{base, head, base_sha, head_sha, summary, total, items, next_cursor}`. `summary` includes `by_change_type`, `by_language`, `by_origin`, `by_decision`, `entities_changed` and `total_changes` across the whole comparison. `total` counts filtered items. Each item has `change_id`, `entity: {iri, type, label}`, `change_type`, `property`, `language`, `before`, `after`, `origin`, `batch_id`, `depends_on`, `depends_on_ids`, and nullable `decision` of type `Mark`. Anonymous axioms have an empty property and a synthetic IRI. Change types are `entity_added`, `entity_removed`, the added/changed/removed forms for `label`, `definition` and `annotation`, and the added/removed forms for `parent`, `edge` and `axiom`. `next_cursor` is null on the last page. Compact JSON is limited to 8 MiB.
+- **200** · `{base, head, base_sha, head_sha, summary, total, items, next_cursor}`. `summary` includes `by_change_type`, `by_language`, `by_origin`, `by_decision`, `entities_changed` and `total_changes` across the whole comparison. `summary.pull_request` is null or `{id, number, branch, status}` for the latest compare apply PR for the named base/head pair. `status` is `open`, `closed` or `merged`. Use this field to recover the PR link after a reload. `total` counts filtered items. Each item has `change_id`, `entity: {iri, type, label}`, `change_type`, `property`, `language`, `before`, `after`, `origin`, `batch_id`, `depends_on`, `depends_on_ids`, and nullable `decision` of type `Mark`. Anonymous axioms have an empty property and a synthetic IRI. Change types are `entity_added`, `entity_removed`, the added/changed/removed forms for `label`, `definition` and `annotation`, and the added/removed forms for `parent`, `edge` and `axiom`. `next_cursor` is null on the last page. Compact JSON is limited to 8 MiB.
 - **404** · Project, repository history, ref or ontology file missing.
 - **409** · Cursor refs moved or mutable filter membership changed.
 - **413** · RDF source exceeds 50 MiB, comparison exceeds 250,000 changed statements or the anonymous nesting or rendering limit, or the serialized page exceeds 8 MiB.
@@ -103,13 +103,31 @@ Required query parameters are `base` and `head`. Optional `limit` defaults to 10
 
 JSON body takes the shared target and optional `title` (1–500 characters) and `description` (up to 20,000 characters). `base` must name a project branch and the project ontology must be Turtle. The route reapplies the accepted changes to the pinned base, commits to `review/<slug>-<suffix>`, and opens a normal PR into the base branch. The response represents a committed local PR even if optional post-claim finalization fails.
 
-- **201** · `{branch, commit_sha, applied, pull_request_number, pull_request_id}`.
+The apply snapshot covers the resolved commits and current change decisions, including edits and comments. Re-saving identical decisions keeps the snapshot unchanged. An unchanged snapshot returns the recorded PR even if it has since been closed or merged. A changed snapshot refreshes the current open PR and its branch. After a close or merge, a changed snapshot opens a new PR. An unchanged retry also leaves the existing title and description in place. On refresh, pass either optional field to edit that value.
+
+- **201** · `{branch, commit_sha, applied, pull_request_number, pull_request_id, already_existed: false}` for a new PR.
+- **200** · The same shape with `already_existed: true` for a snapshot retry or refresh of an existing open PR. On a refresh, the commit SHA can change while the branch, ID and number stay stable.
 - **400** · Normal PR claim validation fails, for example if a required source or target branch is absent at claim.
 - **404** · Project, repository history, ref or ontology file missing at initial resolution.
-- **409** · Ref movement, a surviving stale acceptance, accepted marks changing during materialization, a materialization conflict, or an open PR already exists for the source branch.
+- **409** · Ref movement, a surviving stale acceptance, decisions changing during materialization, an independently moved review branch, a materialization conflict, or an open PR already exists for the source branch.
 - **413** · Source, semantic diff or anonymous-depth limit exceeded.
 - **422** · Invalid target or body, non-Turtle project, base resolves as a commit instead of a branch, no accepted items, or a missing accepted declaration. A dependency failure returns `detail: {message, missing_entity_changes}`.
 - **503** · Review branch creation or commit failed before PR allocation.
+
+
+### Populated-ledger performance follow-up
+
+PostgreSQL compare reads use one consistent transaction snapshot. Committed writes to the decision, proposal, translation, or generated-entity ledgers advance a project revision. Each compare page reuses the sorted origin and decision state while that revision and the compared refs match, and reads full reviewer marks only for visible changes. The immutable diff and these prepared results share the existing 128 MiB estimated cache budget. Cursor semantics and the 8 MiB response limit still apply.
+
+A 100-page traversal of 50,000 synthetic annotation additions, with 50,000 proposal rows and 25,000 stored decisions, used a real bare Git repository and PostgreSQL 17 on an Intel Core 7 240H. The cold figure starts with an empty compare cache. The timings are request times through ASGI at 500 changes per page.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Cold first page | 4.031 s | 2.681 s |
+| Warm median | 1.820 s | 0.015 s |
+| Slowest warm page | 2.075 s | 0.185 s |
+| Full traversal | 185.046 s | 4.415 s |
+| Ledger ORM rows hydrated on a warm page | 75,000 | 250 |
 
 
 ## Verification and remaining work
