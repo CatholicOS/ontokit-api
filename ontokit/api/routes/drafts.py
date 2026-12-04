@@ -245,7 +245,9 @@ async def create_draft(
                 model=model,
             )
             await db.commit()
-        except Exception as exc:
+        except BaseException as exc:
+            # Compensate on cancellation too: a client disconnect or a shutdown
+            # must not leave a draft branch without its proposal ledger.
             await db.rollback()
             if created:
                 try:
@@ -257,6 +259,8 @@ async def create_draft(
                         project_id,
                         exc_info=True,
                     )
+            if not isinstance(exc, Exception):
+                raise
             logger.exception("Draft intake failed for project %s", project_id)
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE, "The draft could not be saved; try again"

@@ -326,3 +326,81 @@ async def test_apply_reuses_and_refreshes_the_review_pull_request(
             .where(PullRequest.project_id == project_id)
         )
     assert count == 2
+
+
+@pytest.mark.asyncio
+async def test_apply_recovers_a_review_branch_left_ahead_by_an_interrupted_apply(
+    project_id: UUID,
+) -> None:
+    """A crash between the Git commit and the receipt must not block later applies."""
+    git = main.app.dependency_overrides[compare.get_git]()
+    compare_url = f"/api/v1/projects/{project_id}/compare"
+    transport = httpx.ASGITransport(app=main.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        draft = (
+            await client.post(
+                f"/api/v1/projects/{project_id}/drafts",
+                files={"file": ("enriched.ttl", ENRICHED)},
+            )
+        ).json()
+        listing = (await client.get(draft["compare_url"])).json()
+        target = {
+            "base": "main",
+            "head": draft["branch"],
+            "base_sha": listing["base_sha"],
+            "head_sha": listing["head_sha"],
+        }
+        spanish = [i for i in listing["items"] if i["language"] == "es"]
+
+        async def accept(item: dict) -> None:
+            response = await client.put(
+                f"{compare_url}/decisions",
+                json={
+                    **target,
+                    "decisions": [{"change_id": item["change_id"], "decision": "accepted"}],
+                },
+            )
+            assert response.status_code == 200, response.text
+
+        await accept(spanish[0])
+        created = (await client.post(f"{compare_url}/apply", json=target)).json()
+        repo = git.get_repository(project_id)
+        filename = "ontology.ttl"
+        content = repo.read_file(created["commit_sha"], filename)
+
+        def stray(message: str) -> str:
+            return str(
+                git.commit_changes(
+                    project_id=project_id,
+                    ontology_content=content + b"\n# interrupted\n",
+                    filename=filename,
+                    message=message,
+                    author_name="A",
+                    author_email="a@example.test",
+                    branch_name=created["branch"],
+                ).hash
+            )
+
+        # The process died after this commit and before the receipt was stored.
+        lost = stray(f"Apply 2 accepted changes from {draft['branch']}")
+        await accept(spanish[1])
+        healed = await client.post(f"{compare_url}/apply", json=target)
+        assert healed.status_code == 200, healed.text
+        result = healed.json()
+        assert result["applied"] == 2
+        commit = repo.repo[result["commit_sha"]]
+        assert str(commit.parent_ids[0]) == created["commit_sha"]
+        assert lost not in {str(parent) for parent in commit.parent_ids}
+
+        # A person's commit on the review branch is never discarded.
+        kept = stray("Fix a typo by hand")
+        await client.put(
+            f"{compare_url}/decisions",
+            json={
+                **target,
+                "decisions": [{"change_id": spanish[1]["change_id"], "decision": "rejected"}],
+            },
+        )
+        refused = await client.post(f"{compare_url}/apply", json=target)
+        assert refused.status_code == 409, refused.text
+        assert repo.get_branch_commit_hash(created["branch"]) == kept

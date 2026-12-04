@@ -15,6 +15,7 @@ from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, cast
 from uuid import UUID, uuid4
 
+import pygit2
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from pydantic import StringConstraints
 from rdflib import Graph
@@ -1181,6 +1182,15 @@ async def apply_accepted_changes(
                         git.create_branch, project_id, branch, comparison.base_sha
                     )
                     created = True
+                elif prior_head is not None:
+                    await asyncio.to_thread(
+                        _discard_interrupted_apply,
+                        git,
+                        project_id,
+                        branch,
+                        prior_head,
+                        request.head,
+                    )
                 commit = await asyncio.to_thread(
                     lambda: git.commit_changes(
                         project_id=project_id,
@@ -1214,7 +1224,9 @@ async def apply_accepted_changes(
                     pull_request, left_out, already_existed=open_request is not None
                 )
                 await db.commit()
-            except Exception as exc:
+            except BaseException as exc:
+                # Compensate on cancellation too: a client disconnect or a
+                # shutdown must not leave Git ahead of the stored receipt.
                 try:
                     if created:
                         await _drop_branch(git, project_id, branch)
@@ -1230,6 +1242,15 @@ async def apply_accepted_changes(
                             logger.critical("Could not restore review branch %s", branch)
                 finally:
                     await db.rollback()
+                logger.warning(
+                    "compare_apply_failed project=%s branch=%s error=%s compensated=%s",
+                    project_id,
+                    branch,
+                    type(exc).__name__,
+                    "branch_removed" if created else "branch_restored_or_untouched",
+                )
+                if not isinstance(exc, Exception):
+                    raise
                 if isinstance(exc, BranchHeadMismatchError):
                     raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
                 if commit_sha is None:
@@ -1240,6 +1261,19 @@ async def apply_accepted_changes(
                     ) from exc
                 raise
 
+    logger.info(
+        "compare_apply project=%s pull_request=%s branch=%s commit=%s applied=%d "
+        "refreshed=%s base_sha=%s head_sha=%s user=%s",
+        project_id,
+        result.pull_request_id,
+        result.branch,
+        result.commit_sha,
+        count,
+        project is None,
+        comparison.base_sha,
+        comparison.head_sha,
+        user.id,
+    )
     try:
         if project is not None:
             await service._finalize_created_pull_request(
@@ -1252,6 +1286,43 @@ async def apply_accepted_changes(
         logger.exception("Could not finalize review PR %s", result.pull_request_id)
         await db.rollback()
     return result
+
+
+_APPLY_MESSAGE = re.compile(r"Apply \d+ accepted changes from (?P<head>.+)\n?\Z")
+
+
+def _discard_interrupted_apply(
+    git: GitRepositoryService, project_id: UUID, branch: str, prior_head: str, head_ref: str
+) -> None:
+    """Move a review branch back when an interrupted apply left it one commit ahead.
+
+    An apply that dies between its Git commit and its database commit leaves
+    the branch ahead of the recorded receipt, and every later apply would then
+    fail the head check for good. The stray commit is recognized by its parent
+    (the recorded head) and by the apply commit message; anything else, such
+    as a person's commit on the review branch, is left for the 409.
+    """
+    repo = git.get_repository(project_id)
+    try:
+        actual = repo.repo.references[f"refs/heads/{branch}"].peel(pygit2.Commit)
+    except (KeyError, ValueError, pygit2.GitError):
+        return
+    if str(actual.id) == prior_head or not actual.parent_ids:
+        return
+    match = _APPLY_MESSAGE.fullmatch(actual.message)
+    if str(actual.parent_ids[0]) != prior_head or match is None or match["head"] != head_ref:
+        return
+    restored = repo.restore_branch_head(
+        branch, expected_head=str(actual.id), target_head=prior_head
+    )
+    logger.warning(
+        "compare_apply_recovered project=%s branch=%s discarded=%s restored_to=%s ok=%s",
+        project_id,
+        branch,
+        actual.id,
+        prior_head,
+        restored,
+    )
 
 
 async def _drop_branch(git: GitRepositoryService, project_id: UUID, branch: str) -> None:
@@ -1413,7 +1484,9 @@ async def revise_change(
             # Keep the same fresh-SHA 409 as decision writes.
             await _require_current_refs(git, project_id, request.base, request.head, comparison)
             raise HTTPException(status.HTTP_409_CONFLICT, "The compared refs moved.") from None
-        except Exception as exc:
+        except BaseException as exc:
+            # Compensate on cancellation too, so the head never keeps a
+            # replacement that has no proposal ledger row.
             try:
                 if commit_sha is not None:
                     restored = await asyncio.to_thread(
@@ -1432,10 +1505,24 @@ async def revise_change(
             logger.error(
                 "Compare revise write failed for project %s (%s)", project_id, type(exc).__name__
             )
+            if not isinstance(exc, Exception):
+                raise
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE, "The draft could not be revised; try again"
             ) from exc
 
+    logger.info(
+        "compare_revise project=%s branch=%s commit=%s change=%s replacement=%s "
+        "batch=%s model=%s user=%s",
+        project_id,
+        request.head,
+        commit_sha,
+        item.change_id,
+        candidate.change_id,
+        batch_id,
+        model,
+        user.id,
+    )
     compare_cache.put(
         (str(project_id), comparison.filename, comparison.base_sha, commit_sha), result
     )
