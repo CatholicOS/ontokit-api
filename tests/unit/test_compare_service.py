@@ -526,6 +526,42 @@ def test_a_rewired_unrooted_cycle_is_refused() -> None:
         compare_graphs(base, head)
 
 
+def _loops(*sizes: int) -> str:
+    """Unrooted rings of one predicate, sized as given."""
+    lines, start = [], 0
+    for size in sizes:
+        lines += [f"_:n{start + i} :p _:n{start + (i + 1) % size} ." for i in range(size)]
+        start += size
+    return "\n".join(lines)
+
+
+def test_one_loop_split_into_two_with_equal_colors_is_refused() -> None:
+    # Every node looks alike to color refinement in both graphs.
+    base, head = _graph(PREFIXES + _loops(6)), _graph(PREFIXES + _loops(3, 3))
+    with pytest.raises(ValueError, match="unrooted cyclic"):
+        compare_graphs(base, head)
+
+
+def test_a_symmetric_loop_rewired_into_a_same_sized_loop_is_refused() -> None:
+    # One component, same size and colors, but :q now crosses the ring.
+    ring = _loops(4) + "\n_:n0 :q _:n1 . _:n2 :q _:n3 ."
+    crossed = _loops(4) + "\n_:n0 :q _:n1 . _:n1 :q _:n2 ."
+    with pytest.raises(ValueError, match="unrooted cyclic"):
+        compare_graphs(_graph(PREFIXES + ring), _graph(PREFIXES + crossed))
+
+
+def test_an_unchanged_symmetric_loop_reparsed_does_not_block_review() -> None:
+    base = _graph(PREFIXES + _loops(50, 50))
+    head = _graph(PREFIXES + _loops(50, 50) + '\n:A rdfs:label "A"@en .')
+    assert [i.change_type for i in compare_graphs(base, head).items] == ["label_added"]
+
+
+def test_an_oversized_unrooted_component_is_refused() -> None:
+    graph = _graph(PREFIXES + _loops(501))
+    with pytest.raises(ValueError, match="too large"):
+        compare_graphs(graph, graph)
+
+
 def test_removing_one_of_two_repeated_blank_edges_is_refused() -> None:
     base = _graph(PREFIXES + ':A :p [ :name "name" ], [ :name "name" ] .')
     head = _graph(PREFIXES + ':A :p [ :name "name" ] .')

@@ -114,7 +114,7 @@ The server starts from the base commit and applies every `accepted` change, remo
 | Code | When |
 |---|---|
 | 403 | The caller is below editor. |
-| 409 | `base` or `head` moved since `base_sha` and `head_sha`, or an accepted change no longer matches the head. |
+| 409 | `base` or `head` moved since `base_sha` and `head_sha`; an accepted change no longer matches the head; or an accepted change refers to a blank structure the base holds more than once, so the server cannot tell which copy it means. |
 | 413 | The applied ontology would exceed the 50 MiB review limit. Nothing is written. |
 | 422 | No accepted changes; `base` is not a branch; the project is not stored as Turtle; or an accepted change depends on an `entity_added` that is not accepted (`detail.missing_entity_changes` lists those IDs). |
 | 503 | The review branch could not be created. If opening the pull request fails, the branch is removed and that error is returned. |
@@ -156,7 +156,7 @@ The server parses the file, normalizes it through the deterministic Turtle seria
 | 413 | More than 250,000 changed statements, or a blank structure past the depth or size limit. |
 | 422 | Bad parameters, a malformed cursor or one issued for other filters, an ontology that does not parse, or a blank-node structure the server cannot match (see below). |
 
-The server matches blank nodes by content. It answers 422 when it cannot pin a change to one structure: a change to repeated identical blank structures, a change to a blank-node loop that no named entity reaches, or any loop reached from a named entity. It answers 413 for a blank structure deeper than 200 levels or larger than 1 MiB once rendered. Unchanged repeated structures and unchanged unreached loops compare normally and survive apply.
+The server matches blank nodes by content. It answers 422 when it cannot pin a change to one structure: a change to repeated identical blank structures, a change to a blank-node loop that no named entity reaches, or any loop reached from a named entity. It treats an unreached loop as unchanged only after it proves the match node by node; a loop over 500 blank nodes, or one too symmetric to prove within a few tries, answers 422 even when unchanged. It answers 413 for a blank structure deeper than 200 levels or larger than 1 MiB once rendered. Unchanged repeated structures and unchanged unreached loops compare normally and survive apply.
 
 ## Cost
 
