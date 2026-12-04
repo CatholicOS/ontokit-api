@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, computed_field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from ontokit.models.pull_request import PRStatus
 
@@ -130,12 +130,6 @@ class DraftIntakeResponse(BaseModel):
 class _DecisionStateFields(BaseModel):
     state: DecisionState = "current"
     superseded_by: str | None = None
-
-    @computed_field  # type: ignore[prop-decorator]
-    @property
-    def stale(self) -> bool:
-        """Compatibility flag used by the original compare List view."""
-        return self.state != "current"
 
 
 class CompareDecisionMark(_DecisionStateFields):

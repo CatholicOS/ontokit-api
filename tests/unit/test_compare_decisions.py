@@ -174,7 +174,8 @@ class TestDecisionRoutes:
         again = _listing(client)
         assert again["summary"]["by_decision"] == {"accepted": 2, "undecided": 2}
         fr = _item(again, "fr")["decision"]
-        assert fr["decision"] == "accepted" and fr["state"] == "current" and fr["stale"] is False
+        assert fr["decision"] == "accepted" and fr["state"] == "current"
+        assert "stale" not in fr
         assert fr["edited_value"] == {
             "kind": "literal",
             "value": "Contrat juridique",

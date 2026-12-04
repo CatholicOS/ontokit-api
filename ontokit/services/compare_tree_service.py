@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -28,30 +29,65 @@ _Placement = tuple[str, bool]
 
 
 class ReviewHierarchy:
-    def __init__(self, hierarchy: CompareHierarchy, kind: HierarchyKind) -> None:
+    def __init__(
+        self,
+        hierarchy: CompareHierarchy,
+        kind: HierarchyKind,
+        filters: CompareFilters | None = None,
+    ) -> None:
         self.kind = kind
         self.index = hierarchy
         self.nodes = {
             iri: node for (node_kind, iri), node in hierarchy.nodes.items() if node_kind == kind
         }
+        scope = filters.subtree_scope() if filters is not None else None
+        self._scope = (
+            None if scope is None else {iri for node_kind, iri in scope if node_kind == kind}
+        )
+        self._context: set[str] = set()
+        if filters is not None and self._scope and filters.subtree is not None:
+            pending = [filters.subtree]
+            while pending:
+                iri = pending.pop()
+                if iri not in self._context:
+                    self._context.add(iri)
+                    pending.extend(self.nodes[iri].parents)
         self.moves = {
             iri: move for (node_kind, iri), move in hierarchy.moves.items() if node_kind == kind
         }
         ghosts: dict[str, list[str]] = defaultdict(list)
         for iri, move in self.moves.items():
             for parent in move.old_parents:
-                ghosts[parent].append(iri)
+                if self.allows_ghost_at(parent):
+                    ghosts[parent].append(iri)
         self.ghosts = ghosts
 
     def sort_key(self, iri: str) -> tuple[str, str]:
         return self.nodes[iri].entity.label.casefold(), iri
 
+    def allows_ghost_at(self, parent: str) -> bool:
+        return self._scope is None or parent in self._scope
+
+    def _allows_edge(self, parent: str, child: str) -> bool:
+        return (
+            self._scope is None
+            or parent in self._scope
+            or (parent in self._context and child in self._context)
+        )
+
     def children(self, iri: str) -> tuple[str, ...]:
-        return self.index.children.get((self.kind, iri), ())
+        children = self.index.children.get((self.kind, iri), ())
+        if self._scope is None or iri in self._scope:
+            return children
+        return tuple(child for child in children if self._allows_edge(iri, child))
+
+    def parents(self, iri: str) -> Iterator[str]:
+        return (parent for parent in self.nodes[iri].parents if self._allows_edge(parent, iri))
 
     @cached_property
     def roots(self) -> list[str]:
-        roots = [iri for iri, node in self.nodes.items() if not node.parents]
+        visible = self.nodes.keys() if self._scope is None else self._scope | self._context
+        roots = [iri for iri in visible if not self.nodes[iri].parents]
         seen: set[str] = set()
 
         def visit(start: str) -> None:
@@ -65,7 +101,7 @@ class ReviewHierarchy:
         for root in roots:
             visit(root)
         # A cycle without any natural root still needs an entry point.
-        for iri in sorted(self.nodes.keys() - seen, key=self.sort_key):
+        for iri in sorted(visible - seen, key=self.sort_key):
             if iri not in seen:
                 roots.append(iri)
                 visit(iri)
@@ -119,6 +155,7 @@ class _ReviewOrder:
     positions: dict[str, int]
     parents: dict[str, str | None]
     ghost_parents: dict[str, str | None]
+    matching_positions: list[int]
 
     def path(self, iri: str, ghost: bool) -> list[str]:
         path = [iri]
@@ -137,7 +174,7 @@ class ReviewTree:
         kind: HierarchyKind,
         filters: CompareFilters,
     ) -> None:
-        self.structure = ReviewHierarchy(hierarchy, kind)
+        self.structure = ReviewHierarchy(hierarchy, kind, filters)
         self._items: dict[_Placement, list[CompareItem]] = defaultdict(list)
         self._matching: Counter[_Placement] = Counter()
         self._undecided: Counter[_Placement] = Counter()
@@ -176,7 +213,11 @@ class ReviewTree:
         pending: list[str] = []
         for iri, ghost in self._matching:
             if ghost:
-                pending.extend(self.structure.moves[iri].old_parents)
+                pending.extend(
+                    parent
+                    for parent in self.structure.moves[iri].old_parents
+                    if self.structure.allows_ghost_at(parent)
+                )
             else:
                 pending.append(iri)
         visible: set[str] = set()
@@ -184,7 +225,7 @@ class ReviewTree:
             iri = pending.pop()
             if iri not in visible:
                 visible.add(iri)
-                pending.extend(self.structure.nodes[iri].parents)
+                pending.extend(self.structure.parents(iri))
         return visible
 
     def _is_visible(self, placement: _Placement) -> bool:
@@ -266,7 +307,7 @@ class ReviewTree:
     @cached_property
     def _order(self) -> _ReviewOrder:
         # Keep unfiltered positions so deciding the selected change leaves it a valid anchor.
-        order = _ReviewOrder([], {}, {}, {})
+        order = _ReviewOrder([], {}, {}, {}, [])
         pending: list[tuple[_Placement, str | None]] = [
             (placement, None) for placement in reversed(self.structure.rows(None))
         ]
@@ -278,7 +319,10 @@ class ReviewTree:
                 continue
             parents[iri] = parent
             for item in self._items.get(placement, ()):
-                order.positions[item.change_id] = len(order.changes)
+                position = len(order.changes)
+                order.positions[item.change_id] = position
+                if item.change_id in self._matching_ids:
+                    order.matching_positions.append(position)
                 order.changes.append((item, ghost))
             if not ghost:
                 pending.extend((child, iri) for child in reversed(self.structure.rows(iri)))
@@ -288,15 +332,18 @@ class ReviewTree:
         self, after: str | None, direction: ReviewDirection
     ) -> tuple[CompareItem | None, list[str]]:
         order = self._order
-        count = len(order.changes)
-        stride = 1 if direction == "next" else -1
-        stop = count if direction == "next" else -1
-        anchor = order.positions.get(after) if after is not None else (-1 if stride == 1 else count)
-        if anchor is not None:
-            for position in range(anchor + stride, stop, stride):
-                item, ghost = order.changes[position]
-                if item.change_id in self._matching_ids:
-                    return item, order.path(item.entity.iri, ghost)
+        positions = order.matching_positions
+        if after is None:
+            index = 0 if direction == "next" else len(positions) - 1
+        elif (anchor := order.positions.get(after)) is None:
+            return None, []
+        elif direction == "next":
+            index = bisect_right(positions, anchor)
+        else:
+            index = bisect_left(positions, anchor) - 1
+        if 0 <= index < len(positions):
+            item, ghost = order.changes[positions[index]]
+            return item, order.path(item.entity.iri, ghost)
         return None, []
 
 

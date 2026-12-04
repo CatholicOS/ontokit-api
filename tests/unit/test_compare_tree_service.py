@@ -123,3 +123,33 @@ def test_roots_call_scales_to_18000_classes() -> None:
     (root,) = tree.level(None)
     assert root.counts.matching == 2_000
     assert perf_counter() - start < 1
+
+
+def test_subtree_filter_keeps_shared_descendants_on_paths_through_the_scope() -> None:
+    base = graph("""
+        :A rdfs:subClassOf :Root .
+        :B rdfs:subClassOf :Root .
+        :Shared rdfs:subClassOf :A, :B .
+    """)
+    result = compare_graphs(base, base + graph(':Shared rdfs:label "Shared" .'))
+    filters = CompareFilters(subtree=NS + "B", hierarchy=result.hierarchy)
+    tree = ReviewTree(result.hierarchy, result.items, "class", filters)
+
+    (branch,) = tree.level(NS + "Root")
+    assert branch.iri == NS + "B"
+    assert branch.counts.matching == 1
+    assert tree.level(NS + "A") == []
+    assert tree.step(None, "next")[1] == [NS + "Root", NS + "B", NS + "Shared"]
+
+
+def test_subtree_filter_does_not_show_ghost_at_other_removed_parent() -> None:
+    base = graph(":Moved rdfs:subClassOf :A, :B .")
+    head = graph(":Moved rdfs:subClassOf :C .")
+    result = compare_graphs(base, head)
+    filters = CompareFilters(subtree=NS + "B", hierarchy=result.hierarchy)
+    tree = ReviewTree(result.hierarchy, result.items, "class", filters)
+    (root,) = tree.level(None)
+    assert root.iri == NS + "B"
+    (ghost,) = tree.level(NS + "B")
+    assert ghost.counts.matching == 3
+    assert tree.step(None, "next")[1] == [NS + "B", NS + "Moved"]

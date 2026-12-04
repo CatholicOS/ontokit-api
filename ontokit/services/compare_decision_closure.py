@@ -11,7 +11,6 @@ from ontokit.services.compare_service import (
     CompareHierarchy,
     CompareItem,
     HierarchyKind,
-    is_undecided,
 )
 
 
@@ -23,6 +22,13 @@ class DecisionPlan:
     overrides_acceptances: list[CompareItem]
     will_overwrite: int
     multi_parent_entities: int
+
+
+class SupersededChangeError(DecisionError):
+    def __init__(self, item: CompareItem) -> None:
+        super().__init__("The change was superseded")
+        self.change_id = item.change_id
+        self.superseded_by = item.decision.superseded_by if item.decision else None
 
 
 def current_decision(item: CompareItem) -> str | None:
@@ -48,6 +54,11 @@ def plan_decisions(
         shown = ", ".join(unknown[:5])
         raise DecisionError(f"{len(unknown)} change IDs are not in this comparison: {shown}")
 
+    for change_id in inputs:
+        item = by_id[change_id]
+        if item.decision is not None and item.decision.state == "superseded":
+            raise SupersededChangeError(item)
+
     dependents: dict[str, list[str]] = defaultdict(list)
     if any(entry.decision == "rejected" for entry in inputs.values()):
         for item in items:
@@ -72,7 +83,11 @@ def plan_decisions(
         pending.append(entry)
         item = by_id[change_id]
         mark = item.decision
-        if mark is None or mark.decision != decision or mark.stale:
+        if mark is not None and mark.state == "superseded":
+            if decision == "rejected" and change_id not in hierarchy.move_changes:
+                return
+            raise SupersededChangeError(item)
+        if mark is None or mark.decision != decision or mark.state != "current":
             inputs[change_id] = entry
             closure.append(item)
 
@@ -113,6 +128,8 @@ def plan_decisions(
         closure=closure,
         reverses_rejections=list(reverses.values()),
         overrides_acceptances=list(overrides.values()),
-        will_overwrite=sum(not is_undecided(by_id[change_id]) for change_id in inputs),
+        will_overwrite=sum(
+            current_decision(by_id[change_id]) in ("accepted", "rejected") for change_id in inputs
+        ),
         multi_parent_entities=len(shared_entities),
     )

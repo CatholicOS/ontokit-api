@@ -60,7 +60,12 @@ from ontokit.schemas.compare import (
 from ontokit.schemas.pull_request import PRCreate
 from ontokit.services.branch_lock import branch_write_locks, pull_request_write_locks
 from ontokit.services.commit_identity import resolve_commit_author
-from ontokit.services.compare_decision_closure import DecisionPlan, current_decision, plan_decisions
+from ontokit.services.compare_decision_closure import (
+    DecisionPlan,
+    SupersededChangeError,
+    current_decision,
+    plan_decisions,
+)
 from ontokit.services.compare_decision_service import (
     CompareDecisionService,
     DecisionError,
@@ -392,7 +397,7 @@ def _review_tree_filters(
     language: Annotated[list[_FilterText] | None, Query(max_length=_MAX_FILTER_VALUES)] = None,
     origin: Annotated[list[CompareOrigin] | None, Query(max_length=3)] = None,
     entity_type: Annotated[list[_FilterText] | None, Query(max_length=_MAX_FILTER_VALUES)] = None,
-    decision: Annotated[list[DecisionFilter] | None, Query(max_length=4)] = None,
+    decision: Annotated[list[DecisionFilter] | None, Query(max_length=5)] = None,
     entity: Annotated[list[CompareIRI] | None, Query(max_length=_MAX_FILTER_VALUES)] = None,
     subtree: Annotated[CompareIRI | None, Query()] = None,
 ) -> CompareFilterSet:
@@ -453,7 +458,7 @@ async def _review_tree(
 ) -> ReviewTree:
     items = comparison.items
     if comparison.review_cache_key is None:
-        items = await _marked_items(db, project_id, base, head, comparison)
+        items = await CompareDecisionService(db).apply_states(items, project_id, base, head)
     filters = _build_review_filters(
         wanted, comparison.hierarchy, undecided_default=undecided_default
     )
@@ -551,10 +556,10 @@ async def next_compare_change(
         project_id, db, base, head, comparison, filters, kind, undecided_default=True
     )
     item, path = await asyncio.to_thread(tree.step, after, direction)
-    if item is not None and item.decision is not None and comparison.review_cache_key is not None:
+    if item is not None and item.decision is not None:
         decisions = CompareDecisionService(db)
         marks = await decisions.load(project_id, base, head, change_ids=[item.change_id])
-        (item,) = decisions.apply([item], marks, comparison.base_sha, comparison.head_sha)
+        (item,) = decisions.hydrate([item], marks)
     return _review_json(
         CompareNextResponse(
             change=CompareItem.model_validate(item) if item is not None else None, path=path
@@ -567,7 +572,11 @@ async def _decision_target(
     db: AsyncSession,
     git: GitRepositoryService,
     user: CurrentUser,
-    request: BulkDecisionRequest | DecisionSetRequest | DecisionPreviewRequest | ApplyRequest | ReviseRequest,
+    request: BulkDecisionRequest
+    | DecisionSetRequest
+    | DecisionPreviewRequest
+    | ApplyRequest
+    | ReviseRequest,
 ) -> _Comparison:
     comparison = await _comparison(
         project_id, db, git, user, request.base, request.head, require_editor=True
@@ -660,7 +669,16 @@ def _scoped_inputs(
     return [
         DecisionInput(item.change_id, decision, None, comment)
         for item in items
-        if (overwrite or is_undecided(item)) and filters.matches(item)
+        if (
+            is_undecided(item)
+            or (
+                overwrite
+                and item.decision is not None
+                and item.decision.state != "superseded"
+                and item.decision.decision in wanted.decision
+            )
+        )
+        and filters.matches(item)
     ]
 
 
@@ -669,6 +687,15 @@ def _decision_plan(
 ) -> DecisionPlan:
     try:
         return plan_decisions(items, hierarchy, inputs)
+    except SupersededChangeError as exc:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {
+                "code": "change_superseded",
+                "change_id": exc.change_id,
+                "superseded_by": exc.superseded_by,
+            },
+        ) from exc
     except DecisionError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
 
@@ -930,11 +957,7 @@ def _eligible_acceptances(
         and item.decision.state == "current"
     }
     by_id = {item.change_id: item for item in items}
-    left_out = ApplyLeftOut(
-        undecided=sum(
-            item.decision is None or item.decision.decision == "pending" for item in items
-        )
-    )
+    left_out = ApplyLeftOut(undecided=sum(is_undecided(item) for item in items))
     for mark in marks:
         if mark.decision != "accepted":
             continue

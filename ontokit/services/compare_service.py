@@ -269,7 +269,9 @@ class CompareHierarchy:
 
 
 def is_undecided(item: CompareItem) -> bool:
-    return item.decision is None or item.decision.decision == "pending"
+    return item.decision is None or (
+        item.decision.state == "current" and item.decision.decision == "pending"
+    )
 
 
 @dataclass(slots=True)
@@ -300,30 +302,39 @@ class CompareFilters:
 
     def __post_init__(self) -> None:
         self._entities = set(self.entity)
-        if self.subtree is not None:
+
+    def subtree_scope(self) -> set[tuple[HierarchyKind, str]] | None:
+        if self.subtree is not None and self._scope is None:
             self._scope = self.hierarchy.subtree(self.subtree)
+        return self._scope
 
     def _in_subtree(self, item: CompareItem) -> bool:
-        if self._scope is None:
+        scope = self.subtree_scope()
+        if scope is None:
             return True
         iri = item.entity.iri
         move_kind = self.hierarchy.move_changes.get(item.change_id)
         if move_kind is not None:
             move = self.hierarchy.moves[move_kind, iri]
-            return any((move_kind, parent) in self._scope for parent in move.old_parents)
+            return any((move_kind, parent) in scope for parent in move.old_parents)
         kind = "property" if item.entity.type in _PROPERTY_TYPES else item.entity.type
         if kind == "class":
-            return ("class", iri) in self._scope
+            return ("class", iri) in scope
         if kind == "property":
-            return ("property", iri) in self._scope
-        return kind is None and (("class", iri) in self._scope or ("property", iri) in self._scope)
+            return ("property", iri) in scope
+        return kind is None and (("class", iri) in scope or ("property", iri) in scope)
 
     def matches(self, item: CompareItem) -> bool:
         if self.decision:
-            current = item.decision.decision if item.decision else UNDECIDED
-            if current not in self.decision and not (
-                UNDECIDED in self.decision and is_undecided(item)
-                or "needs_renewal" in self.decision and item.needs_renewal()
+            mark = item.decision
+            if not (
+                mark is not None
+                and mark.state == "current"
+                and mark.decision in self.decision
+                or UNDECIDED in self.decision
+                and is_undecided(item)
+                or "needs_renewal" in self.decision
+                and item.needs_renewal()
             ):
                 return False
         if self.change_type and item.change_type not in self.change_type:
@@ -917,7 +928,11 @@ def summarize(items: Sequence[CompareItem]) -> CompareSummary:
     by_type = Counter(item.change_type for item in items)
     by_language = Counter(item.language for item in items if item.language)
     by_origin = Counter(item.origin for item in items)
-    by_decision = Counter(item.decision.decision if item.decision else UNDECIDED for item in items)
+    by_decision = Counter(
+        item.decision.decision if item.decision else UNDECIDED
+        for item in items
+        if item.decision is None or item.decision.state == "current"
+    )
     return CompareSummary(
         by_change_type=dict(sorted(by_type.items())),
         by_language=dict(sorted(by_language.items())),
