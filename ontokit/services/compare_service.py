@@ -863,14 +863,22 @@ def rdf_literal(value: ChangeValue) -> RDFLiteral:
     return RDFLiteral(value.value, lang=value.language, datatype=datatype, normalize=False)
 
 
+def _blank_children(graph: Graph, node: BNode) -> dict[Node, list[BNode]]:
+    groups: dict[Node, list[BNode]] = defaultdict(list)
+    for predicate, child in graph.predicate_objects(node):
+        if isinstance(child, BNode):
+            groups[predicate].append(child)
+    return groups
+
+
 def _retained_blank_nodes(
     result: Graph,
+    head: Graph,
     base_index: dict[_Statement, list[_Carrier]],
     head_index: dict[_Statement, list[_Carrier]],
 ) -> dict[BNode, BNode]:
-    """Match blank roots of unchanged anchors before copying new references."""
-    mapped: dict[BNode, BNode] = {}
-    inverse: dict[BNode, BNode] = {}
+    """Match unchanged anchors and their descendants before copying new references."""
+    pending: list[tuple[BNode, BNode]] = []
     for statement, base_carriers in base_index.items():
         if statement.obj.kind != "blank" or len(base_carriers) != 1:
             continue
@@ -882,10 +890,37 @@ def _retained_blank_nodes(
         if not isinstance(old, BNode) or not isinstance(new, BNode):
             continue
         retained = (s, p, old) in result if p is not None else (old, None, None) in result
-        if not retained:
+        if retained:
+            pending.append((old, new))
+
+    mapped: dict[BNode, BNode] = {}
+    inverse: dict[BNode, BNode] = {}
+    base_canon, head_canon = _Canonicalizer(result), _Canonicalizer(head)
+    while pending:
+        old, new = pending.pop()
+        if mapped.get(new) == old:
             continue
-        if mapped.setdefault(new, old) != old or inverse.setdefault(old, new) != new:
+        if new in mapped or old in inverse:
             raise ApplyError("Cannot apply changes with ambiguous blank-node sharing")
+        mapped[new], inverse[old] = old, new
+        old_groups, new_groups = _blank_children(result, old), _blank_children(head, new)
+        if old_groups.keys() != new_groups.keys():
+            raise ApplyError("An unchanged blank-node anchor has different descendants")
+        for predicate, old_children in old_groups.items():
+            new_children = new_groups[predicate]
+            if len(old_children) != len(new_children):
+                raise ApplyError("An unchanged blank-node anchor has different descendants")
+            if len(old_children) > 1:
+                old_by_text = {base_canon.blank(node): node for node in old_children}
+                new_by_text = {head_canon.blank(node): node for node in new_children}
+                if (
+                    len(old_by_text) != len(old_children)
+                    or old_by_text.keys() != new_by_text.keys()
+                ):
+                    raise ApplyError("Cannot match indistinguishable blank-node descendants")
+                pending.extend((node, new_by_text[text]) for text, node in old_by_text.items())
+            else:
+                pending.append((old_children[0], new_children[0]))
     return mapped
 
 
@@ -911,7 +946,7 @@ def apply_accepted(base: Graph, head: Graph, accepted: Sequence[CompareItem]) ->
                 _remove(result, carrier)
 
     has_blanks = any(item.after and item.after.kind == "blank" for item in accepted)
-    fresh = _retained_blank_nodes(result, base_index, head_index) if has_blanks else {}
+    fresh = _retained_blank_nodes(result, head, base_index, head_index) if has_blanks else {}
     for item in accepted:
         edited = item.decision.edited_value if item.decision else None
         if edited is not None:

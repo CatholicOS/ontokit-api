@@ -157,3 +157,10 @@ def test_adding_a_second_owner_reuses_the_retained_blank_node() -> None:
     head = _graph(PREFIXES + ':A :p _:shared . :B :p _:shared . _:shared :name "shared" .')
     (added,) = compare_graphs(base, head).items
     assert isomorphic(apply_accepted(base, head, [added]), head)
+
+
+def test_new_edge_reuses_a_nested_blank_node_from_a_retained_axiom() -> None:
+    base = _graph(PREFIXES + ':A :p [ :q [ :name "shared" ] ] .')
+    head = _graph(PREFIXES + ':A :p [ :q _:shared ] . :B :p _:shared . _:shared :name "shared" .')
+    (added,) = compare_graphs(base, head).items
+    assert isomorphic(apply_accepted(base, head, [added]), head)
