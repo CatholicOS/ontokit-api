@@ -1481,15 +1481,16 @@ def serialize_deterministic(graph: Graph) -> str:
     This ensures consistent diffs in version control.
     """
     base = _find_ontology_iri(graph)
-    if not any(isinstance(s, BNode) or isinstance(o, BNode) for s, _, o in graph):
-        return graph.serialize(format="turtle", base=base)
+    has_blank_nodes = any(isinstance(s, BNode) or isinstance(o, BNode) for s, _, o in graph)
+    source = to_canonical_graph(graph) if has_blank_nodes else graph
 
-    canonical = Graph()
-    for prefix, namespace in graph.namespaces():
-        canonical.bind(prefix, namespace, override=True)
-    for triple in to_canonical_graph(graph):
-        canonical.add(triple)
-    return canonical.serialize(format="turtle", base=base)
+    ordered = Graph()
+    for prefix, namespace in sorted(graph.namespaces()):
+        ordered.bind(prefix, namespace, override=True)
+    # RDFLib allocates generated prefixes in the order it visits predicates.
+    for triple in sorted(source, key=lambda t: (str(t[0]), str(t[1]), t[2].n3())):
+        ordered.add(triple)
+    return ordered.serialize(format="turtle", base=base)
 
 
 def semantic_diff(old_graph: Graph, new_graph: Graph) -> dict[str, Any]:

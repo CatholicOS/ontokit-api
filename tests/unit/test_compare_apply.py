@@ -164,3 +164,17 @@ def test_new_edge_reuses_a_nested_blank_node_from_a_retained_axiom() -> None:
     head = _graph(PREFIXES + ':A :p [ :q _:shared ] . :B :p _:shared . _:shared :name "shared" .')
     (added,) = compare_graphs(base, head).items
     assert isomorphic(apply_accepted(base, head, [added]), head)
+
+
+def test_turtle_uses_stable_prefixes_when_input_order_changes() -> None:
+    from ontokit.git import serialize_deterministic
+
+    statements = [
+        '<urn:thing> <https://many.example/first/name> "Z" .',
+        '<urn:thing> <https://many.example/second/name> "A" .',
+        '<urn:other> <https://many.example/third/name> "B" .',
+    ]
+    one = _graph("\n".join(statements))
+    two = _graph("\n".join(reversed(statements)))
+    assert isomorphic(one, two)
+    assert serialize_deterministic(one) == serialize_deterministic(two)
