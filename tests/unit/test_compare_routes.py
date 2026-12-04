@@ -268,3 +268,14 @@ def test_compare_rejects_a_page_that_exceeds_the_byte_ceiling(
     client, _ = authed_client
     response = client.get(URL, params={"base": "main", "head": "draft", "limit": 1})
     assert response.status_code == 413
+
+
+def test_comparing_head_does_not_repair_repository_refs(git: BareGitRepositoryService) -> None:
+    from ontokit.api.routes.compare import _resolve
+
+    repo = git.get_repository(PROJECT_ID)
+    repo.repo.set_head("refs/heads/missing")
+    base, _, is_base_branch, is_head_branch = _resolve(git, PROJECT_ID, "HEAD", "draft")
+    assert not is_base_branch and is_head_branch
+    assert base == repo.get_branch_commit_hash("main")
+    assert repo.repo.references["HEAD"].target == "refs/heads/missing"

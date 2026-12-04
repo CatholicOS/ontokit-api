@@ -104,11 +104,12 @@ def parse_review_graph(content: bytes, filename: str) -> Graph:
 
 def _resolve(
     git: GitRepositoryService, project_id: UUID, base: str, head: str
-) -> tuple[str, str, bool]:
-    """Return both commit SHAs and whether ``head`` names a branch."""
+) -> tuple[str, str, bool, bool]:
+    """Return both commit SHAs and whether each ref names a branch."""
     repo = git.get_repository(project_id)
-    head_is_branch = f"refs/heads/{head}" in repo.repo.references
-    return repo.get_branch_commit_hash(base), repo.get_branch_commit_hash(head), head_is_branch
+    base_sha, base_is_branch = repo.resolve_review_ref(base)
+    head_sha, head_is_branch = repo.resolve_review_ref(head)
+    return base_sha, head_sha, base_is_branch, head_is_branch
 
 
 def _compute(
@@ -159,7 +160,7 @@ async def _comparison(
     filename = project.git_ontology_path or os.path.basename(project.source_file_path)
 
     try:
-        base_sha, head_sha, head_is_branch = await asyncio.to_thread(
+        base_sha, head_sha, base_is_branch, head_is_branch = await asyncio.to_thread(
             _resolve, git, project_id, base, head
         )
     except ValueError as exc:
@@ -184,9 +185,6 @@ async def _comparison(
 
     items = await StatementOriginService(db).tag(
         project_id, result, head_branch=head if head_is_branch else None
-    )
-    base_is_branch = await asyncio.to_thread(
-        lambda: f"refs/heads/{base}" in git.get_repository(project_id).repo.references
     )
     return _Comparison(
         base_sha,
@@ -304,7 +302,7 @@ async def _require_current_refs(
 ) -> None:
     """Check the immutable comparison again while the write locks are held."""
     try:
-        base_sha, head_sha, _ = await asyncio.to_thread(_resolve, git, project_id, base, head)
+        base_sha, head_sha, _, _ = await asyncio.to_thread(_resolve, git, project_id, base, head)
     except ValueError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, "A reviewed ref no longer exists") from exc
     if (base_sha, head_sha) != (comparison.base_sha, comparison.head_sha):

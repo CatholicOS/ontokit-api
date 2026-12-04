@@ -98,7 +98,7 @@ def _prepare(
 ) -> tuple[str, bytes, CompareResult]:
     """Parse, normalize, and compare the draft against the base head (blocking)."""
     repo = git.get_repository(project_id)
-    base_sha = repo.get_branch_commit_hash(base_branch)
+    base_sha, _ = repo.resolve_review_ref(base_branch, branch_only=True)
     draft = _parse_upload(upload, upload_name)
     base_graph = parse_review_graph(repo.read_file(base_sha, filename), filename)
     result = compare_graphs(base_graph, draft, max_changes=MAX_COMPARE_CHANGES)

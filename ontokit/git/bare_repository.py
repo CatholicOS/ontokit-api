@@ -5,6 +5,7 @@ allowing multiple users to work on different branches simultaneously
 without the limitations of working directory-based operations.
 """
 
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -619,6 +620,34 @@ class BareOntologyRepository:
         """
         commit = self._resolve_ref(ref)
         return str(commit.id)
+
+    def resolve_review_ref(self, ref: str, *, branch_only: bool = False) -> tuple[str, bool]:
+        """Resolve an explicit project branch or commit without changing repository refs."""
+        try:
+            branch = self.repo.references[f"refs/heads/{ref}"]
+        except (KeyError, ValueError, pygit2.GitError):
+            pass
+        else:
+            return str(branch.peel(pygit2.Commit).id), True
+
+        if not branch_only:
+            if ref == "HEAD":
+                try:
+                    return str(self.repo.head.peel(pygit2.Commit).id), False
+                except (KeyError, ValueError, pygit2.GitError):
+                    default_sha, _ = self.resolve_review_ref(
+                        self.get_default_branch(), branch_only=True
+                    )
+                    return default_sha, False
+            if re.fullmatch(r"[0-9a-fA-F]{7,40}", ref):
+                try:
+                    obj = self.repo.get(ref)
+                    if isinstance(obj, pygit2.Commit):
+                        return str(obj.id), False
+                except (KeyError, ValueError, pygit2.GitError):
+                    pass
+
+        raise ValueError(f"Cannot resolve {'branch' if branch_only else 'reference'}: {ref}")
 
     def restore_branch_head(
         self,

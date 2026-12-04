@@ -317,3 +317,16 @@ def test_draft_requires_a_supported_file_part_media_type(
     response = client.post(URL, files={"file": ("draft.owl", ENRICHED_XML, "image/png")})
     assert response.status_code == 415
     record.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("project", "rate")
+def test_draft_base_requires_a_branch_name(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+    record: AsyncMock,
+) -> None:
+    client, _ = authed_client
+    sha = git.get_repository(PROJECT_ID).get_branch_commit_hash("main")
+    response = _post(client, ENRICHED_XML, "enriched.owl", base=sha)
+    assert response.status_code == 422
+    record.assert_not_awaited()
