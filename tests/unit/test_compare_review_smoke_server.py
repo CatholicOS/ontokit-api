@@ -93,3 +93,33 @@ def test_smoke_scripts_stay_out_of_images_and_distributions() -> None:
     build = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["hatch"]["build"]
     assert build["targets"]["wheel"]["packages"] == ["ontokit"]
     assert "scripts/*smoke*" in build["targets"]["sdist"]["exclude"]
+
+
+def test_auth_overrides_receive_the_request(
+    smoke: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Postponed annotations once left `Request` unresolved, so every call answered 422."""
+    import sys
+    from types import SimpleNamespace
+
+    from fastapi.dependencies.utils import get_dependant
+
+    from ontokit.core import auth
+    from ontokit.main import app
+
+    captured: dict[str, object] = {}
+    monkeypatch.setenv(smoke.OPT_IN, "1")
+
+    def no_op(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setitem(sys.modules, "uvicorn", SimpleNamespace(run=no_op))
+    monkeypatch.setattr(smoke, "refusal", no_op)
+    monkeypatch.setattr(app, "dependency_overrides", captured)
+
+    assert smoke.main(["smoke"]) == 0
+
+    for dependency in (auth.get_current_user, auth.get_current_user_optional):
+        dependant = get_dependant(path="/probe", call=captured[dependency])  # type: ignore[arg-type]
+        assert dependant.request_param_name == "request"
+        assert not dependant.query_params

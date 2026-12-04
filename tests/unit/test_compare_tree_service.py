@@ -136,6 +136,8 @@ def test_counts_use_filtered_current_marks_and_both_ai_origins() -> None:
         "self_accepted": 0,
         "self_rejected": 0,
         "self_ai": 0,
+        "needs_parent": 0,
+        "self_needs_parent": 0,
     }
     filters = CompareFilters(origin=["ai", "ai_edited"], decision=["accepted", "needs_renewal"])
     (child,) = ReviewTree(result.hierarchy, items, "class", filters).level(NS + "Root")
@@ -150,6 +152,8 @@ def test_counts_use_filtered_current_marks_and_both_ai_origins() -> None:
         "self_accepted": 1,
         "self_rejected": 0,
         "self_ai": 2,
+        "needs_parent": 0,
+        "self_needs_parent": 0,
     }
 
 
