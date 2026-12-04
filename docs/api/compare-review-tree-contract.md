@@ -232,3 +232,43 @@ FastAPI HTTP errors have a `detail` field. It is a string unless an object or va
 | 503 | Revise pricing unavailable or draft write failed, or apply could not write the review branch. String detail. |
 
 Unexpected failures can produce a generic 500. Apply also forwards errors from normal pull-request creation after rolling back an unsuccessful write.
+
+## Recorded examples
+
+These bodies come from a run against PostgreSQL 17 with the seed in `scripts/seed_compare_review_smoke.py`. They match the shapes above. Commit IDs and SHAs vary per run.
+
+Tree node (`GET /compare/tree?parent=http://example.test/Plant`, a pure move landing here):
+
+```json
+{"iri":"http://example.test/Dog","label":"Dog","entity_type":"class","status":"moved","moved_from":["http://example.test/Animal"],"moved_to":[],"has_children":false,"counts":{"matching":1,"undecided":1,"accepted":0,"rejected":0,"ai":0,"self_matching":1,"self_undecided":1,"self_accepted":0,"self_rejected":0,"self_ai":0}}
+```
+
+The old parent lists the same entity as a `moved_from` ghost with `moved_to: ["http://example.test/Plant"]` and zero counts.
+
+`POST /compare/decisions/preview` (subtree accept):
+
+```json
+{"will_change":7,"will_overwrite":0,"closure":[],"reverses_rejections":[],"overrides_acceptances":[],"multi_parent_entities":0}
+```
+
+`POST /compare/decisions/bulk` and `PUT /compare/decisions`: `{"updated":7,"closure_applied":0}`.
+
+Errors:
+
+```json
+{"detail":{"code":"count_mismatch","will_overwrite":7}}
+{"detail":{"code":"closure_rejected","reverses_rejections":[{"change_id":"bb5af746c5f4c3f114bb4e463b5b0cf8","iri":"http://example.test/Cat","current_decision":"rejected","label":"Cat"}]}}
+{"detail":{"code":"not_revisable","message":"Only added or changed AI literals can be revised."}}
+{"detail":{"message":"The compared refs moved; reload the comparison before deciding.","base_sha":"...","head_sha":"..."}}
+{"detail":"Unknown review tree entity"}
+```
+
+`POST /compare/apply`, first call (201) and repeat (200):
+
+```json
+{"branch":"review/draft-c529be1a","commit_sha":"68f1d38a3c24c904a1f6f1801ac37a63a8c34486","applied":8,"pull_request_number":1,"pull_request_id":"5f868b44-6124-45f1-8c3d-b6c02adc84a6","already_existed":false,"left_out":{"undecided":2,"stale":1,"superseded":0,"dependency_left_out":0}}
+```
+
+The repeat returns the same body with `already_existed: true`.
+
+`GET /compare/next` returns `{"change": CompareItem, "path": ["http://example.test/Root","http://example.test/Plant","http://example.test/Moss"]}`. `GET /compare/locate` returns `{"paths":[["http://example.test/Root","http://example.test/Plant","http://example.test/Dog"],["http://example.test/Root","http://example.test/Animal","http://example.test/Dog"]]}`.
