@@ -432,3 +432,17 @@ def test_blank_node_literals_compare_language_tags_case_insensitively() -> None:
     base = _graph(PREFIXES + ':A :p [ :name "Name"@EN ] .')
     head = _graph(PREFIXES + ':A :p [ :name "Name"@en ] .')
     assert compare_graphs(base, head).items == []
+
+
+def test_unrooted_cycle_is_never_silently_omitted() -> None:
+    base = _graph(PREFIXES)
+    head = _graph(PREFIXES + "_:a :p _:b . _:b :p _:a .")
+    with pytest.raises(ValueError, match="cyclic blank-node"):
+        compare_graphs(base, head)
+
+
+def test_multiple_equivalent_blank_edges_are_never_silently_collapsed() -> None:
+    base = _graph(PREFIXES + ':A :p [ :name "name" ] .')
+    head = _graph(PREFIXES + ':A :p [ :name "name" ], [ :name "name" ] .')
+    with pytest.raises(ValueError, match="indistinguishable blank nodes"):
+        compare_graphs(base, head)

@@ -104,8 +104,7 @@ CHANGE_TYPE_ORDER: dict[str, int] = {
     )
 }
 
-# Anonymous structures nested deeper than this are cut; real OWL axioms stay far
-# below it. RDF lists render iteratively, so list length does not count as depth.
+# RDF lists render iteratively, so list length does not count as nesting depth.
 _MAX_BLANK_DEPTH = 200
 # Prefix for axioms whose root blank node no named entity references.
 AXIOM_IRI_PREFIX = "urn:ontokit:axiom:"
@@ -252,13 +251,17 @@ class _Canonicalizer:
     def __init__(self, graph: Graph) -> None:
         self._graph = graph
         self._memo: dict[BNode, str] = {}
+        self.visited: set[BNode] = set()
 
     def blank(self, node: BNode, path: frozenset[BNode] = frozenset()) -> str:
         cached = self._memo.get(node)
         if cached is not None:
             return cached
-        if node in path or len(path) >= _MAX_BLANK_DEPTH:
-            return "[...]"
+        if node in path:
+            raise ValueError("Cannot compare cyclic blank-node structures")
+        if len(path) >= _MAX_BLANK_DEPTH:
+            raise CompareTooLarge("A blank-node structure exceeds the compare depth limit")
+        self.visited.add(node)
         inner = path | {node}
         members = self._list_members(node)
         if members is not None:
@@ -291,6 +294,7 @@ class _Canonicalizer:
                 return None
             members.append(firsts[0])
             current = rests[0]
+        self.visited.update(seen)
         return members
 
     def term(self, node: Node, path: frozenset[BNode] = frozenset()) -> str:
@@ -329,11 +333,20 @@ def canonical_statements(graph: Graph) -> set[_Statement]:
         if isinstance(s, BNode):
             blank_subjects.add(s)
             continue
-        statements.add(_Statement(str(s), str(p), canon.value(o)))
+        value = canon.value(o)
+        statement = _Statement(str(s), str(p), value)
+        if value.kind == "blank" and statement in statements:
+            raise ValueError("Cannot compare multiple indistinguishable blank nodes on one edge")
+        statements.add(statement)
     for root in blank_subjects - referenced:
         text = canon.blank(root)
         axiom_iri = AXIOM_IRI_PREFIX + hashlib.sha256(text.encode()).hexdigest()[:24]
-        statements.add(_Statement(axiom_iri, "", _Value("blank", text, None, None)))
+        statement = _Statement(axiom_iri, "", _Value("blank", text, None, None))
+        if statement in statements:
+            raise ValueError("Cannot compare multiple indistinguishable blank nodes at axiom roots")
+        statements.add(statement)
+    if blank_subjects - canon.visited:
+        raise ValueError("Cannot compare an unrooted cyclic blank-node component")
     return statements
 
 
@@ -444,6 +457,8 @@ def compare_graphs(base: Graph, head: Graph, *, max_changes: int | None = None) 
     head_statements = canonical_statements(head)
     removed = base_statements - head_statements
     added = head_statements - base_statements
+    if not removed and not added and len(base) != len(head):
+        raise ValueError("Cannot compare a change in blank-node sharing alone")
     if max_changes is not None and len(removed) + len(added) > max_changes:
         raise CompareTooLarge(
             f"The comparison has {len(removed) + len(added)} changed statements; "
