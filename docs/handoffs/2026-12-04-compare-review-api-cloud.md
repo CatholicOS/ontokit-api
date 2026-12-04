@@ -39,3 +39,20 @@ Experts must review an AI-enriched ontology draft against the original quickly: 
 3. **Draft intake.** An endpoint that takes an enriched ontology file for a project, parses it, normalizes it through the deterministic serializer, commits it to a new draft branch, and tags the commit's changes with AI origin and a batch id. Enforce the existing role, size, and rate gates.
 4. **Per-change decisions (storage and API).** Accept, reject, and comment marks per `change_id` against a base and head pair; bulk set by filter; marks survive sessions; stale-head detection. Include the migration with a tested downgrade.
 5. **Apply accepted changes.** Materialize only the accepted changes into a clean branch and pull request through the existing merge path.
+
+## Result (2026-12-04, cloud session)
+
+- **Unit 1 done.** The entity-level compare endpoint is on `claude/compare-review-1204`, with one pull request against `drain/1120-diff-generative`. The final contract is in `docs/api/compare.md`. Changes from the sketch:
+  - `before` and `after` are `{kind, value, language, datatype}` objects.
+  - New change types `axiom_added` and `axiom_removed` cover anonymous axioms.
+  - Each item has a new `depends_on` field.
+  - The response has a new `total`, and the summary a new `total_changes`.
+- **Not used: `semantic_diff()`.** It turns every value into a plain string, which drops language tags and datatypes, and it canonicalizes the whole graph. The new `compare_service` replaces it for this purpose.
+- **Units 2 to 5 not started.** The design, dependencies, and verification needs are in `docs/plans/2026-12-04-1500-feat-compare-review-plan.md`. Each of these units adds ledger tables or migrations, and this session had no PostgreSQL to run their upgrade and downgrade tests.
+- **Tests.** `pytest tests/unit -q --no-cov`: 4,359 passed, 1 skipped, exit 0. 39 of these are new.
+- **Gates.** `ruff check ontokit/ tests/` passed. `ruff format --check` passed on the changed files. `bash scripts/typecheck.sh` found no issues in 206 source files, and `uv run pyright ontokit/` reported 0 errors.
+- **Skipped.** Integration tests were not run (no `DATABASE_URL`), and neither was semgrep. Unit 1 adds no migration.
+- **Home-lane checks still needed:**
+  - Time the comparison on a real FOLIO-sized pair of commits.
+  - Decide whether anonymous visitors to public projects may trigger fresh comparisons. A cap of two per process limits the cost.
+  - Implement Units 2 to 5 from the plan.
