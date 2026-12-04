@@ -7,11 +7,12 @@ import hashlib
 import json
 import logging
 import os
-from dataclasses import dataclass
-from typing import Annotated, Any
+from collections import defaultdict, deque
+from dataclasses import dataclass, field, replace
+from typing import Annotated, Any, cast
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from pydantic import StringConstraints
 from rdflib import Graph
 from sqlalchemy import select
@@ -25,40 +26,68 @@ from ontokit.git.bare_repository import BranchHeadMismatchError
 from ontokit.models.compare_decision import CompareDecision
 from ontokit.models.pull_request import PRStatus, PullRequest
 from ontokit.schemas.compare import (
+    ApplyLeftOut,
     ApplyRequest,
     ApplyResponse,
     BulkDecisionRequest,
     CompareChangeType,
+    CompareFilterSet,
+    CompareIRI,
     CompareItem,
+    CompareLocateResponse,
+    CompareNextResponse,
     CompareOrigin,
     ComparePullRequest,
     CompareResponse,
     CompareSummary,
+    CompareTreeResponse,
     CompareValue,
+    DecisionClosureMark,
     DecisionFilter,
     DecisionListResponse,
+    DecisionPreviewMark,
+    DecisionPreviewRequest,
+    DecisionPreviewResponse,
     DecisionSetRequest,
     DecisionSetResponse,
+    DecisionValue,
+    ReviewDirection,
+    RevisePreviousDecision,
+    ReviseRequest,
+    ReviseResponse,
     StoredDecision,
 )
 from ontokit.schemas.pull_request import PRCreate
 from ontokit.services.branch_lock import branch_write_locks, pull_request_write_locks
 from ontokit.services.commit_identity import resolve_commit_author
+from ontokit.services.compare_decision_closure import (
+    DecisionPlan,
+    SupersededChangeError,
+    current_decision,
+    plan_decisions,
+)
 from ontokit.services.compare_decision_service import (
     CompareDecisionService,
     DecisionError,
+    DecisionIndex,
     DecisionInput,
 )
+from ontokit.services.compare_revise_service import generate_replacement, model_failed, revise_graph
 from ontokit.services.compare_service import (
+    UNDECIDED,
     ApplyError,
+    ChangeValue,
     CompareFilters,
+    CompareHierarchy,
     CompareResult,
     CompareTooLarge,
+    HierarchyKind,
     InvalidCompareCursor,
     StaleCompareCursor,
     apply_accepted,
     compare_cache,
     compare_graphs,
+    is_undecided,
     page_items,
     summarize,
 )
@@ -68,6 +97,7 @@ from ontokit.services.compare_service import (
 from ontokit.services.compare_service import (
     CompareSummary as CompareSummaryData,
 )
+from ontokit.services.compare_tree_service import ReviewHierarchy, ReviewTree, review_tree
 from ontokit.services.ontology import FORMAT_MAP
 from ontokit.services.project_service import get_project_service
 from ontokit.services.pull_request_service import get_pull_request_service
@@ -123,6 +153,12 @@ def _resolve(
     return base_sha, head_sha, base_is_branch, head_is_branch
 
 
+def _compare_review_graphs(base: Graph, head: Graph) -> CompareResult:
+    result = compare_graphs(base, head, max_changes=MAX_COMPARE_CHANGES)
+    collect_translation_digests(head, result)
+    return result
+
+
 def _compute(
     git: GitRepositoryService, project_id: UUID, filename: str, base_sha: str, head_sha: str
 ) -> CompareResult:
@@ -133,8 +169,7 @@ def _compute(
     repo = git.get_repository(project_id)
     base_graph = parse_review_graph(repo.read_file(base_sha, filename), filename)
     head_graph = parse_review_graph(repo.read_file(head_sha, filename), filename)
-    result = compare_graphs(base_graph, head_graph, max_changes=MAX_COMPARE_CHANGES)
-    collect_translation_digests(head_graph, result)
+    result = _compare_review_graphs(base_graph, head_graph)
     compare_cache.put(key, result)
     return result
 
@@ -150,6 +185,10 @@ class _Comparison:
     filename: str = ""
     base_is_branch: bool = False
     page_summary: CompareSummaryData | None = None
+    hierarchy: CompareHierarchy = field(default_factory=CompareHierarchy)
+    review_cache_key: tuple[str, ...] | None = None
+    head_is_branch: bool = False
+    role: str | None = None
 
 
 async def _comparison(
@@ -162,6 +201,7 @@ async def _comparison(
     *,
     require_editor: bool = False,
     page_snapshot: bool = False,
+    hierarchy_only: bool = False,
 ) -> _Comparison:
     """Check access, resolve both refs, and return the origin-tagged items."""
     project = await get_project_service(db).get(project_id, user)
@@ -186,7 +226,14 @@ async def _comparison(
     if revision is not None:
         cached = compare_cache.get(page_key)
         if cached is not None and cached.ledger_revision == revision:
-            return _Comparison(base_sha, head_sha, cached.items, page_summary=cached.page_summary)
+            return _Comparison(
+                base_sha,
+                head_sha,
+                cached.items,
+                page_summary=cached.page_summary,
+                hierarchy=cached.hierarchy,
+                review_cache_key=(*page_key, str(revision)),
+            )
 
     try:
         async with _compute_slots:
@@ -205,20 +252,38 @@ async def _comparison(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "The ontology could not be parsed at one ref"
         ) from exc
 
+    if hierarchy_only:
+        return _Comparison(base_sha, head_sha, [], hierarchy=result.hierarchy)
     items = await StatementOriginService(db).tag(project_id, result, head_branch=head_branch)
     if revision is not None:
         items = await decisions.apply_states(items, project_id, base, head)
         page_summary = summarize(items)
         compare_cache.put(
-            page_key, CompareResult(items, ledger_revision=revision, page_summary=page_summary)
+            page_key,
+            CompareResult(
+                items,
+                ledger_revision=revision,
+                page_summary=page_summary,
+                hierarchy=result.hierarchy,
+            ),
         )
-        return _Comparison(base_sha, head_sha, items, page_summary=page_summary)
+        return _Comparison(
+            base_sha,
+            head_sha,
+            items,
+            page_summary=page_summary,
+            hierarchy=result.hierarchy,
+            review_cache_key=(*page_key, str(revision)),
+        )
     return _Comparison(
         base_sha,
         head_sha,
         items,
         filename,
         base_is_branch,
+        hierarchy=result.hierarchy,
+        head_is_branch=head_is_branch,
+        role=role,
     )
 
 
@@ -240,7 +305,9 @@ async def compare_refs(
     language: Annotated[list[_FilterText] | None, Query(max_length=_MAX_FILTER_VALUES)] = None,
     origin: Annotated[list[CompareOrigin] | None, Query(max_length=3)] = None,
     entity_type: Annotated[list[_FilterText] | None, Query(max_length=_MAX_FILTER_VALUES)] = None,
-    decision: Annotated[list[DecisionFilter] | None, Query(max_length=4)] = None,
+    decision: Annotated[list[DecisionFilter] | None, Query(max_length=5)] = None,
+    entity: Annotated[list[CompareIRI] | None, Query(max_length=_MAX_FILTER_VALUES)] = None,
+    subtree: Annotated[CompareIRI | None, Query()] = None,
     limit: int = Query(default=100, ge=1, le=MAX_COMPARE_PAGE),
     cursor: str | None = Query(default=None, max_length=512),
 ) -> Response:
@@ -271,6 +338,10 @@ async def compare_refs(
         origin=origin or (),
         entity_type=entity_type or (),
         decision=decision or (),
+        entity=entity or (),
+        subtree=subtree,
+        hierarchy=comparison.hierarchy,
+        cursor_context=(str(project_id), base, head),
     )
     try:
         page = page_items(
@@ -294,7 +365,7 @@ async def compare_refs(
             head,
             change_ids=[item.change_id for item in page.items if item.decision],
         )
-        page.items = decisions.apply(page.items, marks, comparison.base_sha, comparison.head_sha)
+        page.items = decisions.hydrate(page.items, marks)
     pull_request = await _find_apply_request(db, project_id, base, head)
     summary = CompareSummary.model_validate(page.summary)
     if pull_request is not None:
@@ -323,12 +394,193 @@ async def compare_refs(
     return Response(content=content, media_type="application/json")
 
 
+def _review_tree_filters(
+    change_type: Annotated[
+        list[CompareChangeType] | None, Query(max_length=_MAX_FILTER_VALUES)
+    ] = None,
+    language: Annotated[list[_FilterText] | None, Query(max_length=_MAX_FILTER_VALUES)] = None,
+    origin: Annotated[list[CompareOrigin] | None, Query(max_length=3)] = None,
+    entity_type: Annotated[list[_FilterText] | None, Query(max_length=_MAX_FILTER_VALUES)] = None,
+    decision: Annotated[list[DecisionFilter] | None, Query(max_length=5)] = None,
+    entity: Annotated[list[CompareIRI] | None, Query(max_length=_MAX_FILTER_VALUES)] = None,
+    subtree: Annotated[CompareIRI | None, Query()] = None,
+) -> CompareFilterSet:
+    return CompareFilterSet(
+        change_type=change_type or [],
+        language=language or [],
+        origin=origin or [],
+        entity_type=entity_type or [],
+        decision=decision or [],
+        entity=entity or [],
+        subtree=subtree,
+    )
+
+
+async def _review_comparison(
+    project_id: UUID,
+    db: AsyncSession,
+    git: GitRepositoryService,
+    user: CurrentUser | None,
+    base: str,
+    head: str,
+) -> _Comparison:
+    page_snapshot = db.get_bind().dialect.name == "postgresql"
+    if page_snapshot:
+        # The ledger generation and lightweight marks come from the same snapshot.
+        await db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+    return await _comparison(project_id, db, git, user, base, head, page_snapshot=page_snapshot)
+
+
+def _build_review_filters(
+    wanted: CompareFilterSet,
+    hierarchy: CompareHierarchy,
+    *,
+    undecided_default: bool = False,
+) -> CompareFilters:
+    return CompareFilters(
+        change_type=wanted.change_type,
+        language=[value.lower() for value in wanted.language],
+        origin=wanted.origin,
+        entity_type=wanted.entity_type,
+        decision=wanted.decision or ((UNDECIDED,) if undecided_default else ()),
+        entity=wanted.entity,
+        subtree=wanted.subtree,
+        hierarchy=hierarchy,
+    )
+
+
+async def _review_tree(
+    project_id: UUID,
+    db: AsyncSession,
+    base: str,
+    head: str,
+    comparison: _Comparison,
+    wanted: CompareFilterSet,
+    kind: HierarchyKind,
+    *,
+    undecided_default: bool = False,
+) -> ReviewTree:
+    items = comparison.items
+    if comparison.review_cache_key is None:
+        items = await CompareDecisionService(db).apply_states(items, project_id, base, head)
+    filters = _build_review_filters(
+        wanted, comparison.hierarchy, undecided_default=undecided_default
+    )
+    return await asyncio.to_thread(
+        review_tree, comparison.review_cache_key, comparison.hierarchy, items, kind, filters
+    )
+
+
+def _review_json(
+    body: CompareTreeResponse | CompareLocateResponse | CompareNextResponse,
+) -> Response:
+    content = body.model_dump_json(exclude_unset=True).encode()
+    if len(content) > MAX_COMPARE_RESPONSE_BYTES:
+        raise HTTPException(
+            status.HTTP_413_CONTENT_TOO_LARGE,
+            "The review response exceeds 8 MiB.",
+        )
+    return Response(content=content, media_type="application/json")
+
+
+@router.get(
+    "/{project_id}/compare/tree",
+    response_model=CompareTreeResponse,
+    response_model_exclude_unset=True,
+)
+async def compare_tree_level(
+    project_id: UUID,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    git: Annotated[GitRepositoryService, Depends(get_git)],
+    user: OptionalUser,
+    base: Annotated[_Ref, Query()],
+    head: Annotated[_Ref, Query()],
+    filters: Annotated[CompareFilterSet, Depends(_review_tree_filters)],
+    kind: Annotated[HierarchyKind, Query()] = "class",
+    parent: Annotated[CompareIRI | None, Query()] = None,
+) -> Response:
+    comparison = await _review_comparison(project_id, db, git, user, base, head)
+    if parent is not None and (kind, parent) not in comparison.hierarchy.nodes:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Unknown review tree parent")
+    tree = await _review_tree(project_id, db, base, head, comparison, filters, kind)
+    nodes = await asyncio.to_thread(tree.level, parent)
+    if parent is None:
+        return _review_json(
+            CompareTreeResponse(
+                base_sha=comparison.base_sha,
+                head_sha=comparison.head_sha,
+                parent=None,
+                nodes=nodes,
+                unplaced=tree.unplaced,
+            )
+        )
+    return _review_json(
+        CompareTreeResponse(
+            base_sha=comparison.base_sha, head_sha=comparison.head_sha, parent=parent, nodes=nodes
+        )
+    )
+
+
+@router.get("/{project_id}/compare/locate", response_model=CompareLocateResponse)
+async def locate_compare_entity(
+    project_id: UUID,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    git: Annotated[GitRepositoryService, Depends(get_git)],
+    user: OptionalUser,
+    base: Annotated[_Ref, Query()],
+    head: Annotated[_Ref, Query()],
+    entity: Annotated[CompareIRI, Query()],
+    kind: Annotated[HierarchyKind, Query()] = "class",
+) -> Response:
+    comparison = await _comparison(project_id, db, git, user, base, head, hierarchy_only=True)
+    if (kind, entity) not in comparison.hierarchy.nodes:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Unknown review tree entity")
+
+    def locate() -> list[list[str]]:
+        return ReviewHierarchy(comparison.hierarchy, kind).locate(entity)
+
+    return _review_json(CompareLocateResponse(paths=await asyncio.to_thread(locate)))
+
+
+@router.get("/{project_id}/compare/next", response_model=CompareNextResponse)
+async def next_compare_change(
+    project_id: UUID,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    git: Annotated[GitRepositoryService, Depends(get_git)],
+    user: OptionalUser,
+    base: Annotated[_Ref, Query()],
+    head: Annotated[_Ref, Query()],
+    filters: Annotated[CompareFilterSet, Depends(_review_tree_filters)],
+    kind: Annotated[HierarchyKind, Query()] = "class",
+    after: Annotated[str | None, Query(min_length=1, max_length=32, pattern=r"^[0-9a-f]+$")] = None,
+    direction: Annotated[ReviewDirection, Query()] = "next",
+) -> Response:
+    comparison = await _review_comparison(project_id, db, git, user, base, head)
+    tree = await _review_tree(
+        project_id, db, base, head, comparison, filters, kind, undecided_default=True
+    )
+    item, path = await asyncio.to_thread(tree.step, after, direction)
+    if item is not None and item.decision is not None:
+        decisions = CompareDecisionService(db)
+        marks = await decisions.load(project_id, base, head, change_ids=[item.change_id])
+        (item,) = decisions.hydrate([item], marks)
+    return _review_json(
+        CompareNextResponse(
+            change=CompareItem.model_validate(item) if item is not None else None, path=path
+        )
+    )
+
+
 async def _decision_target(
     project_id: UUID,
     db: AsyncSession,
     git: GitRepositoryService,
     user: CurrentUser,
-    request: BulkDecisionRequest | DecisionSetRequest | ApplyRequest,
+    request: BulkDecisionRequest
+    | DecisionSetRequest
+    | DecisionPreviewRequest
+    | ApplyRequest
+    | ReviseRequest,
 ) -> _Comparison:
     comparison = await _comparison(
         project_id, db, git, user, request.base, request.head, require_editor=True
@@ -375,7 +627,7 @@ async def _store(
     user: CurrentUser,
     request: BulkDecisionRequest | DecisionSetRequest,
     comparison: _Comparison,
-    inputs: list[DecisionInput],
+    plan: DecisionPlan,
 ) -> DecisionSetResponse:
     try:
         updated = await CompareDecisionService(db).upsert(
@@ -385,14 +637,138 @@ async def _store(
             base_sha=comparison.base_sha,
             head_sha=comparison.head_sha,
             items=comparison.items,
-            inputs=inputs,
+            inputs=list(plan.inputs.values()),
             user_id=user.id,
         )
+        await db.commit()
     except DecisionError as exc:
         await db.rollback()
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
-    await db.commit()
-    return DecisionSetResponse(updated=updated)
+    except Exception:
+        await db.rollback()
+        raise
+    return DecisionSetResponse(updated=updated, closure_applied=len(plan.closure))
+
+
+async def _marked_items(
+    db: AsyncSession, project_id: UUID, base: str, head: str, comparison: _Comparison
+) -> list[CompareItemData]:
+    decisions = CompareDecisionService(db)
+    marks = await decisions.load(project_id, base, head)
+    return decisions.apply(comparison.items, marks, comparison.base_sha, comparison.head_sha)
+
+
+def _scoped_inputs(
+    items: list[CompareItemData],
+    hierarchy: CompareHierarchy,
+    wanted: CompareFilterSet,
+    decision: str,
+    *,
+    overwrite: bool,
+    comment: str | None = None,
+) -> list[DecisionInput]:
+    if overwrite and not {"accepted", "rejected"}.intersection(wanted.decision):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "Overwrite requires a decision filter including accepted or rejected",
+        )
+    filters = _build_review_filters(wanted, hierarchy, undecided_default=True)
+    return [
+        DecisionInput(item.change_id, decision, None, comment)
+        for item in items
+        if (
+            is_undecided(item)
+            or (
+                overwrite
+                and item.decision is not None
+                and item.decision.state != "superseded"
+                and item.decision.decision in wanted.decision
+            )
+        )
+        and filters.matches(item)
+    ]
+
+
+def _superseded_conflict(change_id: str, superseded_by: str | None) -> HTTPException:
+    return HTTPException(
+        status.HTTP_409_CONFLICT,
+        {"code": "change_superseded", "change_id": change_id, "superseded_by": superseded_by},
+    )
+
+
+def _decision_plan(
+    items: list[CompareItemData], hierarchy: CompareHierarchy, inputs: list[DecisionInput]
+) -> DecisionPlan:
+    try:
+        return plan_decisions(items, hierarchy, inputs)
+    except SupersededChangeError as exc:
+        raise _superseded_conflict(exc.change_id, exc.superseded_by) from exc
+    except DecisionError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+
+
+def _preview_mark(item: CompareItemData) -> DecisionPreviewMark:
+    return DecisionPreviewMark(
+        change_id=item.change_id,
+        iri=item.entity.iri,
+        current_decision=cast(DecisionValue | None, current_decision(item)),
+    )
+
+
+def _closure_mark(item: CompareItemData) -> DecisionClosureMark:
+    return DecisionClosureMark(
+        change_id=item.change_id,
+        iri=item.entity.iri,
+        current_decision=cast(DecisionValue | None, current_decision(item)),
+        label=item.entity.label,
+    )
+
+
+def _require_reversal_confirmation(plan: DecisionPlan, reverse_rejections: bool) -> None:
+    if plan.reverses_rejections and not reverse_rejections:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {
+                "code": "closure_rejected",
+                "reverses_rejections": [
+                    _closure_mark(item).model_dump() for item in plan.reverses_rejections
+                ],
+            },
+        )
+
+
+@router.post("/{project_id}/compare/decisions/preview", response_model=DecisionPreviewResponse)
+async def preview_decisions(
+    project_id: UUID,
+    request: DecisionPreviewRequest,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    git: Annotated[GitRepositoryService, Depends(get_git)],
+    user: RequiredUser,
+) -> DecisionPreviewResponse:
+    """Describe a decision's exact write scope and closure without storing marks."""
+    comparison = await _decision_target(project_id, db, git, user, request)
+    items = await _marked_items(db, project_id, request.base, request.head, comparison)
+    if request.filters is not None:
+        inputs = _scoped_inputs(
+            items,
+            comparison.hierarchy,
+            request.filters,
+            request.decision,
+            overwrite=request.overwrite,
+        )
+    else:
+        inputs = [
+            DecisionInput(change_id, request.decision) for change_id in request.change_ids or ()
+        ]
+    plan = _decision_plan(items, comparison.hierarchy, inputs)
+    return DecisionPreviewResponse(
+        will_change=len(plan.inputs),
+        will_overwrite=plan.will_overwrite,
+        closure=[_closure_mark(item) for item in plan.closure],
+        reverses_rejections=[_closure_mark(item) for item in plan.reverses_rejections],
+        overrides_acceptances=[_preview_mark(item) for item in plan.overrides_acceptances],
+        multi_parent_entities=plan.multi_parent_entities,
+    )
 
 
 @router.put("/{project_id}/compare/decisions", response_model=DecisionSetResponse)
@@ -415,7 +791,10 @@ async def set_decisions(
     ]
     async with branch_write_locks(db, project_id, {request.base, request.head}):
         await _require_current_refs(git, project_id, request.base, request.head, comparison)
-        return await _store(project_id, db, user, request, comparison, inputs)
+        items = await _marked_items(db, project_id, request.base, request.head, comparison)
+        plan = _decision_plan(items, comparison.hierarchy, inputs)
+        _require_reversal_confirmation(plan, request.reverse_rejections)
+        return await _store(project_id, db, user, request, comparison, plan)
 
 
 @router.post("/{project_id}/compare/decisions/bulk", response_model=DecisionSetResponse)
@@ -430,27 +809,37 @@ async def set_decisions_by_filter(
     comparison = await _decision_target(project_id, db, git, user, request)
     async with branch_write_locks(db, project_id, {request.base, request.head}):
         await _require_current_refs(git, project_id, request.base, request.head, comparison)
-        marks = await CompareDecisionService(db).load(project_id, request.base, request.head)
-        items = CompareDecisionService.apply(
-            comparison.items, marks, comparison.base_sha, comparison.head_sha
+        items = await _marked_items(db, project_id, request.base, request.head, comparison)
+        inputs = _scoped_inputs(
+            items,
+            comparison.hierarchy,
+            request.filters,
+            request.decision,
+            overwrite=request.overwrite,
+            comment=request.comment,
         )
-        wanted = request.filters
-        filters = CompareFilters(
-            change_type=wanted.change_type,
-            language=[value.lower() for value in wanted.language],
-            origin=wanted.origin,
-            entity_type=wanted.entity_type,
-            decision=wanted.decision,
-        )
-        inputs = [
-            DecisionInput(item.change_id, request.decision, None, request.comment)
-            for item in items
-            if filters.matches(item)
-        ]
-        if not inputs:
+        plan = _decision_plan(items, comparison.hierarchy, inputs)
+        move_overwrites = {
+            current_decision(item)
+            for item in plan.closure
+            if item.change_id in comparison.hierarchy.move_changes
+            and current_decision(item) in ("accepted", "rejected")
+        }
+        if (
+            request.overwrite
+            and request.expected_count != plan.will_overwrite
+            or move_overwrites
+            and (not request.overwrite or not move_overwrites.issubset(request.filters.decision))
+        ):
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                {"code": "count_mismatch", "will_overwrite": plan.will_overwrite},
+            )
+        _require_reversal_confirmation(plan, request.reverse_rejections)
+        if not plan.inputs:
             await db.commit()
-            return DecisionSetResponse(updated=0)
-        return await _store(project_id, db, user, request, comparison, inputs)
+            return DecisionSetResponse(updated=0, closure_applied=0)
+        return await _store(project_id, db, user, request, comparison, plan)
 
 
 @router.get("/{project_id}/compare/decisions", response_model=DecisionListResponse)
@@ -470,7 +859,7 @@ async def list_decisions(
         project_id, base, head, cursor=cursor, limit=limit + 1
     )
     marks = rows[:limit]
-    orphaned = set(CompareDecisionService.orphaned(comparison.items, marks))
+    index = DecisionIndex(comparison.items)
     return DecisionListResponse(
         base=base,
         head=head,
@@ -486,8 +875,9 @@ async def list_decisions(
                 updated_at=mark.updated_at.isoformat() if mark.updated_at else None,
                 base_sha=mark.base_sha,
                 head_sha=mark.head_sha,
-                stale=(mark.base_sha, mark.head_sha) != (comparison.base_sha, comparison.head_sha),
-                orphaned=mark.change_id in orphaned,
+                state=index.state(mark.change_id, mark.dependency_fingerprint, mark.superseded_by),
+                superseded_by=mark.superseded_by,
+                orphaned=mark.change_id not in index.items and mark.superseded_by is None,
             )
             for mark in marks
         ],
@@ -543,7 +933,7 @@ def _decision_snapshot(comparison: _Comparison, marks: list[CompareDecision]) ->
     digest = hashlib.sha256()
     digest.update(f"{comparison.base_sha}:{comparison.head_sha}\n".encode())
     for mark in sorted(marks, key=lambda row: row.change_id):
-        if mark.change_id in present:
+        if mark.change_id in present or mark.decision == "accepted":
             value = (
                 mark.change_id,
                 mark.base_sha,
@@ -551,13 +941,17 @@ def _decision_snapshot(comparison: _Comparison, marks: list[CompareDecision]) ->
                 mark.decision,
                 mark.edited_value,
                 mark.comment,
+                mark.dependency_fingerprint,
+                mark.superseded_by,
             )
             digest.update(json.dumps(value, sort_keys=True).encode())
             digest.update(b"\n")
     return digest.hexdigest()
 
 
-def _apply_response(pr: PullRequest, *, already_existed: bool) -> ApplyResponse:
+def _apply_response(
+    pr: PullRequest, left_out: ApplyLeftOut, *, already_existed: bool
+) -> ApplyResponse:
     assert pr.compare_commit_sha is not None and pr.compare_applied is not None
     return ApplyResponse(
         branch=pr.source_branch,
@@ -566,7 +960,64 @@ def _apply_response(pr: PullRequest, *, already_existed: bool) -> ApplyResponse:
         pull_request_number=pr.pr_number,
         pull_request_id=str(pr.id),
         already_existed=already_existed,
+        left_out=left_out,
     )
+
+
+def _eligible_acceptances(
+    items: list[CompareItemData], marks: list[CompareDecision], hierarchy: CompareHierarchy
+) -> tuple[list[CompareItemData], ApplyLeftOut]:
+    accepted = {
+        item.change_id: item
+        for item in items
+        if item.decision
+        and item.decision.decision == "accepted"
+        and item.decision.state == "current"
+    }
+    by_id = {item.change_id: item for item in items}
+    left_out = ApplyLeftOut(undecided=sum(is_undecided(item) for item in items))
+    for mark in marks:
+        if mark.decision != "accepted":
+            continue
+        if mark.superseded_by is not None:
+            left_out.superseded += 1
+        elif (item := by_id.get(mark.change_id)) is None or (
+            item.decision is not None and item.decision.state == "stale"
+        ):
+            left_out.stale += 1
+
+    # If a declaration is ineligible, drop everything requiring it, including
+    # a declaration that itself requires a missing declaration.
+    dependents: dict[str, list[str]] = defaultdict(list)
+    for item in accepted.values():
+        for dependency in item.depends_on_ids:
+            dependents[dependency].append(item.change_id)
+    # Treat each move as one apply unit, including marks predating move closure.
+    for move in hierarchy.moves.values():
+        first, *rest = move.change_ids
+        for peer in rest:
+            if first in accepted:
+                dependents[peer].append(first)
+            if peer in accepted:
+                dependents[first].append(peer)
+    missing = sorted(dependents.keys() - accepted.keys())
+    queue = deque(missing)
+    while queue:
+        for change_id in dependents[queue.popleft()]:
+            if accepted.pop(change_id, None) is not None:
+                left_out.dependency_left_out += 1
+                queue.append(change_id)
+    if not accepted:
+        if missing:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                {
+                    "message": "Accept the new entities these changes need, or reject the changes.",
+                    "missing_entity_changes": missing,
+                },
+            )
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "No changes are accepted")
+    return list(accepted.values()), left_out
 
 
 @router.post(
@@ -599,26 +1050,7 @@ async def apply_accepted_changes(
     items = CompareDecisionService.apply(
         comparison.items, marks, comparison.base_sha, comparison.head_sha
     )
-    accepted = [i for i in items if i.decision and i.decision.decision == "accepted"]
-    if any(item.decision and item.decision.stale for item in accepted):
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            "The compared refs moved since some changes were accepted. Review those changes again.",
-        )
-    if not accepted:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "No changes are accepted")
-    accepted_ids = {item.change_id for item in accepted}
-    missing = sorted(
-        {dependency for item in accepted for dependency in item.depends_on_ids} - accepted_ids
-    )
-    if missing:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_CONTENT,
-            {
-                "message": "Accept the new entities these changes need, or reject the changes.",
-                "missing_entity_changes": missing,
-            },
-        )
+    accepted, left_out = _eligible_acceptances(items, marks, comparison.hierarchy)
 
     snapshot = _decision_snapshot(comparison, marks)
     new_branch = f"review/{_slug(request.head)}-{uuid4().hex[:8]}"
@@ -642,7 +1074,7 @@ async def apply_accepted_changes(
             if _decision_snapshot(comparison, current_marks) != snapshot:
                 raise HTTPException(status.HTTP_409_CONFLICT, "The decisions changed during apply")
             if existing is not None and existing.compare_snapshot == snapshot:
-                result = _apply_response(existing, already_existed=True)
+                result = _apply_response(existing, left_out, already_existed=True)
                 await db.commit()
                 response.status_code = status.HTTP_200_OK
                 return result
@@ -713,7 +1145,9 @@ async def apply_accepted_changes(
                 pull_request.compare_snapshot = snapshot
                 pull_request.compare_commit_sha = commit_sha
                 pull_request.compare_applied = count
-                result = _apply_response(pull_request, already_existed=open_request is not None)
+                result = _apply_response(
+                    pull_request, left_out, already_existed=open_request is not None
+                )
                 await db.commit()
             except Exception as exc:
                 try:
@@ -762,3 +1196,174 @@ async def _drop_branch(git: GitRepositoryService, project_id: UUID, branch: str)
         logger.critical(
             "Could not remove review branch %s of project %s", branch, project_id, exc_info=True
         )
+
+
+def _prepare_revision(
+    git: GitRepositoryService,
+    project_id: UUID,
+    comparison: _Comparison,
+    item: CompareItemData,
+    value: ChangeValue,
+) -> tuple[bytes, CompareResult, CompareItemData]:
+    repo = git.get_repository(project_id)
+    filename = comparison.filename
+    base = parse_review_graph(repo.read_file(comparison.base_sha, filename), filename)
+    head = parse_review_graph(repo.read_file(comparison.head_sha, filename), filename)
+    content = revise_graph(base, head, item, value, review_rdf_format(filename))
+    # Compare the serialized graph to ensure the replacement survives a round trip.
+    revised = parse_review_graph(content, filename)
+    result = _compare_review_graphs(base, revised)
+    for candidate in result.items:
+        if (
+            candidate.entity.iri == item.entity.iri
+            and candidate.property == item.property
+            and candidate.change_type == item.change_type
+            and candidate.after == value
+        ):
+            return content, result, candidate
+    raise model_failed()
+
+
+@router.post("/{project_id}/compare/revise", response_model=ReviseResponse)
+async def revise_change(
+    project_id: UUID,
+    request: ReviseRequest,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    git: Annotated[GitRepositoryService, Depends(get_git)],
+    user: RequiredUser,
+    x_byo_api_key: Annotated[str | None, Header(alias="X-BYO-API-Key")] = None,
+) -> ReviseResponse:
+    """Commit one new AI proposal and link the previous decision to it."""
+    comparison = await _decision_target(project_id, db, git, user, request)
+    if not comparison.head_is_branch:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The head must be a branch")
+    default_branch = await asyncio.to_thread(git.get_default_branch, project_id)
+    if request.head in {default_branch, request.base}:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            {
+                "code": "not_revisable",
+                "message": "The head must be a separate review branch.",
+            },
+        )
+    item = next((item for item in comparison.items if item.change_id == request.change_id), None)
+    if item is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "The change is absent from this comparison")
+    if (
+        item.origin not in ("ai", "ai_edited")
+        or item.after is None
+        or item.after.kind != "literal"
+        or not item.change_type.endswith(("_added", "_changed"))
+    ):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            {
+                "code": "not_revisable",
+                "message": "Only added or changed AI literals can be revised.",
+            },
+        )
+    decisions = CompareDecisionService(db)
+    old_marks = await decisions.load(
+        project_id, request.base, request.head, change_ids=[item.change_id]
+    )
+    if old_marks and old_marks[0].superseded_by is not None:
+        raise _superseded_conflict(item.change_id, old_marks[0].superseded_by)
+    value, model = await generate_replacement(
+        db, project_id, user, comparison.role or "", item, x_byo_api_key
+    )
+    try:
+        async with _compute_slots:
+            content, result, candidate = await asyncio.to_thread(
+                _prepare_revision, git, project_id, comparison, item, value
+            )
+    except CompareTooLarge as exc:
+        raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, str(exc)) from exc
+
+    batch_id = uuid4()
+    author_name, author_email = await resolve_commit_author(db, user)
+    async with branch_write_locks(db, project_id, {request.base, request.head}):
+        await _require_current_refs(git, project_id, request.base, request.head, comparison)
+        marks = await decisions.load(
+            project_id, request.base, request.head, change_ids=[item.change_id, candidate.change_id]
+        )
+        for mark in marks:
+            if mark.change_id == candidate.change_id:
+                # A content ID with an older mark cannot identify a new undecided proposal.
+                raise model_failed()
+            if mark.superseded_by is not None:
+                raise _superseded_conflict(item.change_id, mark.superseded_by)
+        commit_sha = None
+        try:
+            commit = await asyncio.to_thread(
+                git.commit_changes,
+                project_id=project_id,
+                ontology_content=content,
+                filename=comparison.filename,
+                message=f"Revise AI proposal {item.change_id}",
+                author_name=author_name,
+                author_email=author_email,
+                branch_name=request.head,
+                expected_head=comparison.head_sha,
+            )
+            commit_sha = commit.hash
+            await StatementOriginService(db).record(
+                project_id=project_id,
+                batch_id=batch_id,
+                branch=request.head,
+                items=[replace(candidate, before=None)],
+                source="compare_revise",
+                user_id=user.id,
+                model=model,
+            )
+            previous = await decisions.supersede(
+                project_id, request.base, request.head, item.change_id, candidate.change_id
+            )
+            response = ReviseResponse(
+                head_sha=commit_sha,
+                change=CompareItem.model_validate(
+                    replace(
+                        candidate,
+                        origin="ai",
+                        batch_id=str(batch_id),
+                        supersedes=previous
+                        if previous and previous.decision != "pending"
+                        else None,
+                    )
+                ),
+                supersedes=RevisePreviousDecision(
+                    change_id=item.change_id,
+                    decision=previous.decision if previous else None,  # type: ignore[arg-type]
+                ),
+            )
+            await db.commit()
+        except BranchHeadMismatchError:
+            # Keep the same fresh-SHA 409 as decision writes.
+            await _require_current_refs(git, project_id, request.base, request.head, comparison)
+            raise HTTPException(status.HTTP_409_CONFLICT, "The compared refs moved.") from None
+        except Exception as exc:
+            try:
+                if commit_sha is not None:
+                    restored = await asyncio.to_thread(
+                        git.restore_branch_head,
+                        project_id,
+                        request.head,
+                        expected_head=commit_sha,
+                        target_head=comparison.head_sha,
+                    )
+                    if not restored:
+                        logger.critical(
+                            "Could not restore the draft head for project %s", project_id
+                        )
+            finally:
+                await db.rollback()
+            logger.error(
+                "Compare revise write failed for project %s (%s)", project_id, type(exc).__name__
+            )
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE, "The draft could not be revised; try again"
+            ) from exc
+
+    compare_cache.put(
+        (str(project_id), comparison.filename, comparison.base_sha, commit_sha), result
+    )
+    return response

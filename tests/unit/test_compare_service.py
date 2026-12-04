@@ -496,3 +496,17 @@ def test_oversized_blank_value_fails_with_a_resource_limit(monkeypatch: pytest.M
     )
     with pytest.raises(CompareTooLarge, match="blank-node rendering"):
         compare_graphs(base, head)
+
+
+def test_undecided_filter_includes_pending_marks(result: CompareResult) -> None:
+    from dataclasses import replace
+
+    from ontokit.services.compare_service import DecisionMark
+
+    item = result.items[0]
+    assert CompareFilters(decision=["undecided"]).matches(
+        replace(item, decision=DecisionMark("pending"))
+    )
+    assert CompareFilters(decision=["pending"]).matches(
+        replace(item, decision=DecisionMark("pending"))
+    )

@@ -19,9 +19,10 @@ import hashlib
 import json
 import threading
 from collections import Counter, OrderedDict, defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import chain
+from types import MappingProxyType
 from typing import Literal as TypingLiteral
 from typing import NamedTuple
 
@@ -159,6 +160,16 @@ class CompareEntity:
     label: str
 
 
+DecisionState = TypingLiteral["current", "stale", "superseded"]
+
+
+@dataclass(frozen=True, slots=True)
+class SupersededDecision:
+    change_id: str
+    decision: str
+    edited_value: ChangeValue | None
+
+
 @dataclass(frozen=True, slots=True)
 class DecisionMark:
     """A reviewer's mark on one change, as stored for a base and head pair."""
@@ -168,8 +179,8 @@ class DecisionMark:
     comment: str | None = None
     user_id: str | None = None
     updated_at: str | None = None
-    # True when the mark was made against a different base or head commit.
-    stale: bool = False
+    state: DecisionState = "current"
+    superseded_by: str | None = None
 
 
 UNDECIDED = "undecided"
@@ -189,6 +200,78 @@ class CompareItem:
     depends_on: str | None = None
     depends_on_ids: tuple[str, ...] = ()
     decision: DecisionMark | None = None
+    supersedes: SupersededDecision | None = None
+
+    def needs_renewal(self) -> bool:
+        return self.supersedes is not None or (
+            self.decision is not None and self.decision.state == "stale"
+        )
+
+
+HierarchyKind = TypingLiteral["class", "property"]
+
+_HIERARCHY_PREDICATES: tuple[tuple[HierarchyKind, URIRef], ...] = (
+    ("class", RDFS.subClassOf),
+    ("property", RDFS.subPropertyOf),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class HierarchyNode:
+    entity: CompareEntity
+    # None means absent from that side. An empty tuple means a root.
+    base_parents: tuple[str, ...] | None
+    head_parents: tuple[str, ...] | None
+
+    @property
+    def parents(self) -> tuple[str, ...]:
+        if self.head_parents is not None:
+            return self.head_parents
+        return self.base_parents or ()
+
+
+@dataclass(frozen=True, slots=True)
+class HierarchyMove:
+    iri: str
+    old_parents: tuple[str, ...]
+    new_parents: tuple[str, ...]
+    change_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CompareHierarchy:
+    """Named class and property hierarchies, with head-side placement where present."""
+
+    nodes: Mapping[tuple[HierarchyKind, str], HierarchyNode] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    children: Mapping[tuple[HierarchyKind, str], tuple[str, ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    moves: Mapping[tuple[HierarchyKind, str], HierarchyMove] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    move_changes: Mapping[str, HierarchyKind] = field(default_factory=lambda: MappingProxyType({}))
+
+    def subtree(self, iri: str) -> set[tuple[HierarchyKind, str]]:
+        pending = [(kind, iri) for kind, _ in _HIERARCHY_PREDICATES if (kind, iri) in self.nodes]
+        seen: set[tuple[HierarchyKind, str]] = set()
+        while pending:
+            key = pending.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            pending.extend((key[0], child) for child in self.children.get(key, ()))
+        return seen
+
+    def descendants(self, iri: str) -> set[str]:
+        return {child for _, child in self.subtree(iri)}
+
+
+def is_undecided(item: CompareItem) -> bool:
+    return item.decision is None or (
+        item.decision.state == "current" and item.decision.decision == "pending"
+    )
 
 
 @dataclass(slots=True)
@@ -201,6 +284,7 @@ class CompareResult:
     translation_digests: dict[str, str] = field(default_factory=dict)
     ledger_revision: int | None = None
     page_summary: CompareSummary | None = None
+    hierarchy: CompareHierarchy = field(default_factory=CompareHierarchy)
 
 
 @dataclass(slots=True)
@@ -210,11 +294,51 @@ class CompareFilters:
     origin: Sequence[str] = ()
     entity_type: Sequence[str] = ()
     decision: Sequence[str] = ()
+    entity: Sequence[str] = ()
+    subtree: str | None = None
+    hierarchy: CompareHierarchy = field(default_factory=CompareHierarchy, repr=False)
+    cursor_context: tuple[str, ...] = ()
+    _scope: set[tuple[HierarchyKind, str]] | None = field(init=False, default=None, repr=False)
+    _entities: set[str] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._entities = set(self.entity)
+
+    def subtree_scope(self) -> set[tuple[HierarchyKind, str]] | None:
+        if self.subtree is not None and self._scope is None:
+            self._scope = self.hierarchy.subtree(self.subtree)
+        return self._scope
+
+    def _in_subtree(self, item: CompareItem) -> bool:
+        scope = self.subtree_scope()
+        if scope is None:
+            return True
+        iri = item.entity.iri
+        move_kind = self.hierarchy.move_changes.get(item.change_id)
+        if move_kind is not None:
+            move = self.hierarchy.moves[move_kind, iri]
+            return (move_kind, iri) in scope or any(
+                (move_kind, parent) in scope for parent in move.old_parents
+            )
+        kind = "property" if item.entity.type in _PROPERTY_TYPES else item.entity.type
+        if kind == "class":
+            return ("class", iri) in scope
+        if kind == "property":
+            return ("property", iri) in scope
+        return kind is None and (("class", iri) in scope or ("property", iri) in scope)
 
     def matches(self, item: CompareItem) -> bool:
         if self.decision:
-            current = item.decision.decision if item.decision else UNDECIDED
-            if current not in self.decision:
+            mark = item.decision
+            if not (
+                mark is not None
+                and mark.state == "current"
+                and mark.decision in self.decision
+                or UNDECIDED in self.decision
+                and is_undecided(item)
+                or "needs_renewal" in self.decision
+                and item.needs_renewal()
+            ):
                 return False
         if self.change_type and item.change_type not in self.change_type:
             return False
@@ -222,12 +346,26 @@ class CompareFilters:
             return False
         if self.origin and item.origin not in self.origin:
             return False
-        return not (self.entity_type and item.entity.type not in self.entity_type)
+        if self.entity_type and item.entity.type not in self.entity_type:
+            return False
+        if self._entities and item.entity.iri not in self._entities:
+            return False
+        return self._in_subtree(item)
 
     def fingerprint(self) -> str:
         parts = [sorted(self.change_type), sorted(self.language)]
         parts += [sorted(self.origin), sorted(self.entity_type), sorted(self.decision)]
+        scope = self.scope_fingerprint()
+        if scope is not None:
+            parts.append([scope])
         return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:16]
+
+    def scope_fingerprint(self) -> str | None:
+        if not self.cursor_context and not self.entity and self.subtree is None:
+            return None
+        return hashlib.sha256(
+            json.dumps([self.cursor_context, sorted(self._entities), self.subtree]).encode()
+        ).hexdigest()[:16]
 
 
 @dataclass(slots=True)
@@ -238,6 +376,7 @@ class CompareSummary:
     entities_changed: int
     total_changes: int
     by_decision: dict[str, int] = field(default_factory=dict)
+    needs_renewal: int = 0
 
 
 @dataclass(slots=True)
@@ -441,6 +580,103 @@ def _display_labels(graph: Graph, iris: set[str]) -> dict[str, str]:
             if iri not in best or candidate < best[iri]:
                 best[iri] = candidate
     return {iri: label for iri, (_, label) in best.items() if label}
+
+
+_PROPERTY_TYPES = frozenset(
+    {"property", "object_property", "datatype_property", "annotation_property"}
+)
+
+
+def _side_hierarchy(
+    graph: Graph, types: Mapping[str, str], kind: HierarchyKind, predicate: URIRef
+) -> dict[str, set[str]]:
+    kinds = {"class"} if kind == "class" else _PROPERTY_TYPES
+    parents: dict[str, set[str]] = {iri: set() for iri, name in types.items() if name in kinds}
+    for child, parent in graph.subject_objects(predicate):
+        if isinstance(child, URIRef) and isinstance(parent, URIRef):
+            parents.setdefault(str(child), set()).add(str(parent))
+            parents.setdefault(str(parent), set())
+    return parents
+
+
+def _build_hierarchy(
+    base: Graph,
+    head: Graph,
+    base_types: Mapping[str, str],
+    head_types: Mapping[str, str],
+    items: Sequence[CompareItem],
+) -> CompareHierarchy:
+    by_kind = {
+        kind: (
+            _side_hierarchy(base, base_types, kind, predicate),
+            _side_hierarchy(head, head_types, kind, predicate),
+        )
+        for kind, predicate in _HIERARCHY_PREDICATES
+    }
+    base_iris = set(chain.from_iterable(old for old, _ in by_kind.values()))
+    head_iris = set(chain.from_iterable(new for _, new in by_kind.values()))
+    head_labels = _display_labels(head, head_iris)
+    base_labels = _display_labels(base, base_iris - head_labels.keys())
+    nodes: dict[tuple[HierarchyKind, str], HierarchyNode] = {}
+    children: dict[tuple[HierarchyKind, str], list[str]] = defaultdict(list)
+    for kind, (old, new) in by_kind.items():
+        for iri in old.keys() | new.keys():
+            entity_type = head_types.get(iri) or base_types.get(iri)
+            if entity_type not in (_PROPERTY_TYPES if kind == "property" else {"class"}):
+                entity_type = kind
+            node = HierarchyNode(
+                CompareEntity(
+                    iri,
+                    entity_type,
+                    head_labels.get(iri) or base_labels.get(iri) or _local_name(iri),
+                ),
+                tuple(sorted(old[iri])) if iri in old else None,
+                tuple(sorted(new[iri])) if iri in new else None,
+            )
+            nodes[kind, iri] = node
+            for parent in node.parents:
+                children[kind, parent].append(iri)
+
+    # Use the same structural change groups for placement and decision closure.
+    move_items: dict[tuple[HierarchyKind, str], list[CompareItem]] = defaultdict(list)
+    kinds_by_predicate = {str(predicate): kind for kind, predicate in _HIERARCHY_PREDICATES}
+    for item in items:
+        if item.change_type in {"parent_added", "parent_removed"}:
+            item_kind = kinds_by_predicate.get(item.property)
+            if item_kind is not None:
+                move_items[item_kind, item.entity.iri].append(item)
+    moves: dict[tuple[HierarchyKind, str], HierarchyMove] = {}
+    move_changes: dict[str, HierarchyKind] = {}
+    for key, candidates in move_items.items():
+        old_parents = tuple(
+            sorted(
+                {
+                    item.before.value
+                    for item in candidates
+                    if item.change_type == "parent_removed" and item.before is not None
+                }
+            )
+        )
+        new_parents = tuple(
+            sorted(
+                {
+                    item.after.value
+                    for item in candidates
+                    if item.change_type == "parent_added" and item.after is not None
+                }
+            )
+        )
+        if old_parents and new_parents:
+            ids = tuple(item.change_id for item in candidates)
+            moves[key] = HierarchyMove(key[1], old_parents, new_parents, ids)
+            move_changes.update((change_id, key[0]) for change_id in ids)
+
+    return CompareHierarchy(
+        MappingProxyType(nodes),
+        MappingProxyType({key: tuple(iris) for key, iris in children.items()}),
+        MappingProxyType(moves),
+        MappingProxyType(move_changes),
+    )
 
 
 # --- classification -------------------------------------------------------
@@ -659,6 +895,7 @@ def compare_graphs(base: Graph, head: Graph, *, max_changes: int | None = None) 
         items=items,
         added_entities=added_entities,
         multi_valued_slots={slot for slot, count in changed_slots.items() if count > 1},
+        hierarchy=_build_hierarchy(base, head, base_types, head_types, items),
     )
 
 
@@ -694,7 +931,11 @@ def summarize(items: Sequence[CompareItem]) -> CompareSummary:
     by_type = Counter(item.change_type for item in items)
     by_language = Counter(item.language for item in items if item.language)
     by_origin = Counter(item.origin for item in items)
-    by_decision = Counter(item.decision.decision if item.decision else UNDECIDED for item in items)
+    by_decision = Counter(
+        item.decision.decision if item.decision else UNDECIDED
+        for item in items
+        if item.decision is None or item.decision.state == "current"
+    )
     return CompareSummary(
         by_change_type=dict(sorted(by_type.items())),
         by_language=dict(sorted(by_language.items())),
@@ -702,6 +943,7 @@ def summarize(items: Sequence[CompareItem]) -> CompareSummary:
         entities_changed=len({item.entity.iri for item in items}),
         total_changes=len(items),
         by_decision=dict(sorted(by_decision.items())),
+        needs_renewal=sum(item.needs_renewal() for item in items),
     )
 
 
@@ -709,7 +951,14 @@ def _encode_cursor(
     offset: int, base_sha: str, head_sha: str, filters: CompareFilters, membership: str | None
 ) -> str:
     raw = json.dumps(
-        {"o": offset, "b": base_sha, "h": head_sha, "f": filters.fingerprint(), "m": membership}
+        {
+            "o": offset,
+            "b": base_sha,
+            "h": head_sha,
+            "f": filters.fingerprint(),
+            "m": membership,
+            "s": filters.scope_fingerprint(),
+        }
     )
     return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
 
@@ -726,6 +975,8 @@ def _decode_cursor(
         raise InvalidCompareCursor("The cursor is not valid.") from exc
     if type(offset) is not int or offset < 0:
         raise InvalidCompareCursor("The cursor is not valid.")
+    if data.get("s") != filters.scope_fingerprint():
+        raise StaleCompareCursor("The comparison scope has changed; restart from the first page.")
     if fingerprint != filters.fingerprint():
         raise InvalidCompareCursor("The cursor belongs to different filters.")
     if (cursor_base, cursor_head) != (base_sha, head_sha):
@@ -759,6 +1010,8 @@ def page_items(
                 filters.origin,
                 filters.entity_type,
                 filters.decision,
+                filters.entity,
+                filters.subtree is not None,
             )
         )
         else items
@@ -791,6 +1044,12 @@ def _retained_bytes(result: CompareResult) -> int:
     # Estimate PY object overhead and allow four bytes per character. Repeated
     # labels and IRIs are charged for each item, even when Python shares them.
     weight = 256 + len(result.translation_digests) * 256 + len(result.multi_valued_slots) * 256
+    hierarchy = result.hierarchy
+    for node in hierarchy.nodes.values():
+        weight += 384 + 4 * (len(node.entity.iri) + len(node.entity.label))
+        weight += 16 * (len(node.base_parents or ()) + len(node.head_parents or ()))
+    weight += sum(96 + 16 * len(children) for children in hierarchy.children.values())
+    weight += sum(256 + 64 * len(move.change_ids) for move in hierarchy.moves.values())
     for item in result.items:
         text_length = (
             len(item.change_id)
@@ -800,7 +1059,12 @@ def _retained_bytes(result: CompareResult) -> int:
             + len(item.language or "")
             + len(item.batch_id or "")
         )
-        for value in (item.before, item.after):
+        superseded_edit = None
+        if item.supersedes is not None:
+            weight += 256
+            text_length += len(item.supersedes.change_id)
+            superseded_edit = item.supersedes.edited_value
+        for value in (item.before, item.after, superseded_edit):
             if value is not None:
                 text_length += (
                     len(value.value) + len(value.datatype or "") + len(value.language or "")
