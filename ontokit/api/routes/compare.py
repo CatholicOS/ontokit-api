@@ -82,11 +82,11 @@ def get_git() -> GitRepositoryService:
     return get_git_service()
 
 
-def _parse(content: bytes, filename: str) -> Graph:
+def parse_review_graph(content: bytes, filename: str) -> Graph:
     ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     rdf_format = FORMAT_MAP.get(ext)
-    if rdf_format is None:
-        raise ValueError(f"Unsupported file format: {ext}")
+    if rdf_format is None or rdf_format not in {"xml", "turtle", "n3", "nt"}:
+        raise ValueError(f"Unsupported file format: {ext or 'none'}")
     graph = Graph()
     graph.parse(data=content, format=rdf_format)
     return graph
@@ -109,8 +109,8 @@ def _compute(
     if cached is not None:
         return cached
     repo = git.get_repository(project_id)
-    base_graph = _parse(repo.read_file(base_sha, filename), filename)
-    head_graph = _parse(repo.read_file(head_sha, filename), filename)
+    base_graph = parse_review_graph(repo.read_file(base_sha, filename), filename)
+    head_graph = parse_review_graph(repo.read_file(head_sha, filename), filename)
     result = compare_graphs(base_graph, head_graph, max_changes=MAX_COMPARE_CHANGES)
     compare_cache.put(key, result)
     return result
@@ -403,8 +403,8 @@ def _build_review(
     """Parse both commits and return the base with the accepted changes, serialized."""
     repo = git.get_repository(project_id)
     filename = comparison.filename
-    base_graph = _parse(repo.read_file(comparison.base_sha, filename), filename)
-    head_graph = _parse(repo.read_file(comparison.head_sha, filename), filename)
+    base_graph = parse_review_graph(repo.read_file(comparison.base_sha, filename), filename)
+    head_graph = parse_review_graph(repo.read_file(comparison.head_sha, filename), filename)
     return serialize_deterministic(apply_accepted(base_graph, head_graph, accepted)).encode()
 
 

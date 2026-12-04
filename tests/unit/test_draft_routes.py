@@ -250,3 +250,17 @@ class TestDraftIntake:
 def test_requires_authentication(client: TestClient) -> None:
     response = client.post(URL, files={"file": ("d.ttl", ORIGINAL)})
     assert response.status_code == 401
+
+
+@pytest.mark.usefixtures("project", "rate")
+def test_draft_refuses_a_context_capable_format(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+    record: AsyncMock,
+) -> None:
+    client, _ = authed_client
+    context_free = b'{"@id":"urn:contract","urn:label":"Contract"}'
+    response = _post(client, context_free, "draft.jsonld")
+    assert response.status_code == 422
+    assert [branch.name for branch in git.list_branches(PROJECT_ID)] == ["main"]
+    record.assert_not_awaited()

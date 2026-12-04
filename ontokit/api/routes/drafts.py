@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile, status
 from rdflib import Graph
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ontokit.api.routes.compare import MAX_COMPARE_CHANGES
+from ontokit.api.routes.compare import MAX_COMPARE_CHANGES, parse_review_graph
 from ontokit.core.auth import RequiredUser
 from ontokit.core.database import get_db
 from ontokit.core.limits import MAX_TURTLE_PAYLOAD_BYTES
@@ -64,12 +64,7 @@ def _slug(name: str | None) -> str:
 
 
 def _parse_upload(content: bytes, filename: str) -> Graph:
-    ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-    rdf_format = FORMAT_MAP.get(ext)
-    if rdf_format is None:
-        raise ValueError(f"Unsupported file format: {ext or 'none'}")
-    graph = Graph()
-    graph.parse(data=content, format=rdf_format)
+    graph = parse_review_graph(content, filename)
     if len(graph) == 0:
         raise ValueError("The file holds no statements")
     return graph

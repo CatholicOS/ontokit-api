@@ -238,3 +238,10 @@ class TestCompareRoute:
         project_service.get.side_effect = HTTPException(status_code=403, detail="no")
         client, _ = authed_client
         assert client.get(URL, params={"base": "main", "head": "draft"}).status_code == 403
+
+
+def test_compare_refuses_a_context_capable_format() -> None:
+    from ontokit.api.routes.compare import parse_review_graph
+
+    with pytest.raises(ValueError, match="Unsupported file format"):
+        parse_review_graph(b'{"@id":"urn:contract","urn:label":"Contract"}', "ontology.jsonld")
