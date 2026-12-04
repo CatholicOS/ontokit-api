@@ -446,3 +446,15 @@ def test_multiple_equivalent_blank_edges_are_never_silently_collapsed() -> None:
     head = _graph(PREFIXES + ':A :p [ :name "name" ], [ :name "name" ] .')
     with pytest.raises(ValueError, match="indistinguishable blank nodes"):
         compare_graphs(base, head)
+
+
+def test_cache_evicts_by_retained_weight_before_entry_count() -> None:
+    base = _graph(PREFIXES)
+    head = _graph(PREFIXES + ':A rdfs:label "One fairly short label" .')
+    result = compare_graphs(base, head)
+    cache = CompareCache(capacity=8, max_bytes=1_400)
+    cache.put(("first",), result)
+    assert cache.get(("first",)) is result
+    cache.put(("second",), result)
+    assert cache.get(("first",)) is None
+    assert cache.get(("second",)) is result

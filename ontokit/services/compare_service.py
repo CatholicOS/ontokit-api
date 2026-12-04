@@ -702,35 +702,65 @@ def page_items(
 # --- cache ----------------------------------------------------------------
 
 
+def _retained_bytes(result: CompareResult) -> int:
+    # Estimate PY object overhead and allow four bytes per character. Repeated
+    # labels and IRIs are charged for each item, even when Python shares them.
+    weight = 256 + len(result.translation_digests) * 256 + len(result.multi_valued_slots) * 256
+    for item in result.items:
+        text_length = (
+            len(item.change_id)
+            + len(item.entity.iri)
+            + len(item.entity.label)
+            + len(item.property)
+            + len(item.language or "")
+        )
+        for value in (item.before, item.after):
+            if value is not None:
+                text_length += (
+                    len(value.value) + len(value.datatype or "") + len(value.language or "")
+                )
+        weight += 512 + 4 * text_length
+    for iri, facts in result.added_entities.items():
+        weight += 256 + 4 * (len(iri) + sum(len(v) for values in facts.values() for v in values))
+    return weight
+
+
 class CompareCache:
-    """Small in-process LRU of computed comparisons, keyed by commit SHAs.
+    """An in-process LRU of immutable comparisons, bounded by count and estimated size."""
 
-    A key names immutable content (two commit SHAs and a path), so entries
-    never go stale; the cap bounds memory.
-    """
-
-    def __init__(self, capacity: int = 8) -> None:
+    def __init__(self, capacity: int = 8, *, max_bytes: int = 128 * 1024 * 1024) -> None:
         self._capacity = capacity
-        self._entries: OrderedDict[tuple[str, ...], CompareResult] = OrderedDict()
+        self._max_bytes = max_bytes
+        self._used_bytes = 0
+        self._entries: OrderedDict[tuple[str, ...], tuple[CompareResult, int]] = OrderedDict()
         self._lock = threading.Lock()
 
     def get(self, key: tuple[str, ...]) -> CompareResult | None:
         with self._lock:
-            result = self._entries.get(key)
-            if result is not None:
-                self._entries.move_to_end(key)
-            return result
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            self._entries.move_to_end(key)
+            return entry[0]
 
     def put(self, key: tuple[str, ...], result: CompareResult) -> None:
+        weight = _retained_bytes(result)
         with self._lock:
-            self._entries[key] = result
-            self._entries.move_to_end(key)
-            while len(self._entries) > self._capacity:
-                self._entries.popitem(last=False)
+            previous = self._entries.pop(key, None)
+            if previous is not None:
+                self._used_bytes -= previous[1]
+            if weight > self._max_bytes:
+                return
+            self._entries[key] = result, weight
+            self._used_bytes += weight
+            while len(self._entries) > self._capacity or self._used_bytes > self._max_bytes:
+                _, (_, removed_weight) = self._entries.popitem(last=False)
+                self._used_bytes -= removed_weight
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._used_bytes = 0
 
 
 compare_cache = CompareCache()
