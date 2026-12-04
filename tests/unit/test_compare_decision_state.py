@@ -13,6 +13,7 @@ from ontokit.models import CompareDecision
 from ontokit.services.compare_decision_service import CompareDecisionService
 from tests.unit.test_compare_decisions import (
     APPLY,
+    COMPARE,
     DECISIONS,
     DRAFT,
     ORIGINAL,
@@ -142,6 +143,22 @@ def test_dependency_edit_stales_marks_and_needs_renewal_selects_live_rows(
     assert marks[french["change_id"]]["state"] == "current"
     renewal = _listing(client, decision="needs_renewal")
     assert {i["change_id"] for i in renewal["items"]} == {edge["change_id"], new["change_id"]}
+    filters = {"base": "main", "head": "draft", "decision": "needs_renewal"}
+    tree = client.get(f"{COMPARE}/tree", params=filters)
+    assert tree.status_code == 200, tree.text
+    (row,) = tree.json()["nodes"]
+    assert (row["counts"]["matching"], row["counts"]["undecided"]) == (2, 1)
+    next_edge = client.get(f"{COMPARE}/next", params={**filters, "change_type": "edge_added"})
+    assert next_edge.json()["change"]["decision"]["state"] == "stale"
+    preview = {
+        **_target(renewal),
+        "decision": "accepted",
+        "filters": {"change_type": ["edge_added"], "decision": ["needs_renewal"]},
+    }
+    assert client.post(f"{DECISIONS}/preview", json=preview).json()["will_change"] == 0
+    preview["filters"]["decision"].append("accepted")
+    scoped = client.post(f"{DECISIONS}/preview", json={**preview, "overwrite": True}).json()
+    assert (scoped["will_change"], scoped["will_overwrite"]) == (1, 1)
     response = client.post(APPLY, json=_target(renewal))
     assert response.status_code == 201, response.text
     assert response.json()["applied"] == 2  # French label and the still-current declaration.
@@ -197,8 +214,6 @@ def test_next_preserves_dependency_state_and_replacement_metadata_on_warm_reads(
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
-    from tests.unit.test_compare_decisions import COMPARE
-
     client, db = authed_client
     _commit(git, DRAFT + b':Lease a owl:Class ; rdfs:label "Lease"@en .')
     listing = _listing(client)
@@ -246,8 +261,6 @@ def test_next_preserves_dependency_state_and_replacement_metadata_on_warm_reads(
 def test_resurfaced_superseded_mark_stays_out_of_next_and_cannot_be_overwritten(
     authed_client: tuple[TestClient, AsyncMock],
 ) -> None:
-    from tests.unit.test_compare_decisions import COMPARE
-
     client, db = authed_client
     listing = _listing(client)
     item = _item(listing, "es")

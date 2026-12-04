@@ -425,3 +425,28 @@ def test_revise_will_not_commit_to_the_default_branch(
     assert response.json()["detail"]["code"] == "not_revisable"
     model.chat.assert_not_awaited()
     assert git.get_repository(PROJECT_ID).get_branch_commit_hash("main") == commit.hash
+
+
+def test_revise_preserves_the_link_on_a_resurfaced_superseded_proposal(
+    authed_client: tuple[TestClient, AsyncMock],
+    proposals: Session,
+    model: MagicMock,
+) -> None:
+    from tests.unit.test_compare_decision_state import _supersede
+
+    _seed(proposals, "Contrato")
+    client, db = authed_client
+    listing = _listing(client)
+    old = _item(listing, "es")
+    _decide(client, listing, [{"change_id": old["change_id"], "decision": "accepted"}])
+    replacement = "a" * 32
+    _supersede(db, old["change_id"], replacement)
+    response = _post(client, listing, old)
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == {
+        "code": "change_superseded",
+        "change_id": old["change_id"],
+        "superseded_by": replacement,
+    }
+    assert _marks(client)[old["change_id"]]["superseded_by"] == replacement
+    model.chat.assert_not_awaited()

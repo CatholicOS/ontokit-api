@@ -686,20 +686,20 @@ def _scoped_inputs(
     ]
 
 
+def _superseded_conflict(change_id: str, superseded_by: str | None) -> HTTPException:
+    return HTTPException(
+        status.HTTP_409_CONFLICT,
+        {"code": "change_superseded", "change_id": change_id, "superseded_by": superseded_by},
+    )
+
+
 def _decision_plan(
     items: list[CompareItemData], hierarchy: CompareHierarchy, inputs: list[DecisionInput]
 ) -> DecisionPlan:
     try:
         return plan_decisions(items, hierarchy, inputs)
     except SupersededChangeError as exc:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            {
-                "code": "change_superseded",
-                "change_id": exc.change_id,
-                "superseded_by": exc.superseded_by,
-            },
-        ) from exc
+        raise _superseded_conflict(exc.change_id, exc.superseded_by) from exc
     except DecisionError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
 
@@ -1259,6 +1259,12 @@ async def revise_change(
                 "message": "Only added or changed AI literals can be revised.",
             },
         )
+    decisions = CompareDecisionService(db)
+    old_marks = await decisions.load(
+        project_id, request.base, request.head, change_ids=[item.change_id]
+    )
+    if old_marks and old_marks[0].superseded_by is not None:
+        raise _superseded_conflict(item.change_id, old_marks[0].superseded_by)
     value, model = await generate_replacement(
         db, project_id, user, comparison.role or "", item, x_byo_api_key
     )
@@ -1272,14 +1278,17 @@ async def revise_change(
 
     batch_id = uuid4()
     author_name, author_email = await resolve_commit_author(db, user)
-    decisions = CompareDecisionService(db)
     async with branch_write_locks(db, project_id, {request.base, request.head}):
         await _require_current_refs(git, project_id, request.base, request.head, comparison)
-        if await decisions.load(
-            project_id, request.base, request.head, change_ids=[candidate.change_id]
-        ):
-            # A content ID with an older mark cannot identify a new undecided proposal.
-            raise model_failed()
+        marks = await decisions.load(
+            project_id, request.base, request.head, change_ids=[item.change_id, candidate.change_id]
+        )
+        for mark in marks:
+            if mark.change_id == candidate.change_id:
+                # A content ID with an older mark cannot identify a new undecided proposal.
+                raise model_failed()
+            if mark.superseded_by is not None:
+                raise _superseded_conflict(item.change_id, mark.superseded_by)
         commit_sha = None
         try:
             commit = await asyncio.to_thread(
