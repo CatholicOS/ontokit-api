@@ -23,7 +23,7 @@ from ontokit.core.database import async_session_maker, engine
 from ontokit.git.bare_repository import BareGitRepositoryService
 from ontokit.models.ai_proposed_statement import AIProposedStatement
 from ontokit.models.compare_decision import CompareDecision
-from ontokit.models.project import Project
+from ontokit.models.project import Project, ProjectMember
 from ontokit.services.compare_service import compare_cache, statement_hash
 from tests.integration.conftest import needs_db
 
@@ -97,6 +97,8 @@ async def test_populated_compare_page_budget(
                 source_file_path="ontology.ttl",
             )
         )
+        await db.flush()
+        db.add(ProjectMember(project_id=project_id, user_id="bench", role="owner"))
         await db.flush()
         await db.execute(
             insert(AIProposedStatement),
