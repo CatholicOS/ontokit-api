@@ -160,6 +160,16 @@ class CompareEntity:
     label: str
 
 
+DecisionState = TypingLiteral["current", "stale", "superseded"]
+
+
+@dataclass(frozen=True, slots=True)
+class SupersededDecision:
+    change_id: str
+    decision: str
+    edited_value: ChangeValue | None
+
+
 @dataclass(frozen=True, slots=True)
 class DecisionMark:
     """A reviewer's mark on one change, as stored for a base and head pair."""
@@ -169,8 +179,8 @@ class DecisionMark:
     comment: str | None = None
     user_id: str | None = None
     updated_at: str | None = None
-    # True when the mark was made against a different base or head commit.
-    stale: bool = False
+    state: DecisionState = "current"
+    superseded_by: str | None = None
 
 
 UNDECIDED = "undecided"
@@ -190,6 +200,12 @@ class CompareItem:
     depends_on: str | None = None
     depends_on_ids: tuple[str, ...] = ()
     decision: DecisionMark | None = None
+    supersedes: SupersededDecision | None = None
+
+    def needs_renewal(self) -> bool:
+        return self.supersedes is not None or (
+            self.decision is not None and self.decision.state == "stale"
+        )
 
 
 HierarchyKind = TypingLiteral["class", "property"]
@@ -307,6 +323,7 @@ class CompareFilters:
             current = item.decision.decision if item.decision else UNDECIDED
             if current not in self.decision and not (
                 UNDECIDED in self.decision and is_undecided(item)
+                or "needs_renewal" in self.decision and item.needs_renewal()
             ):
                 return False
         if self.change_type and item.change_type not in self.change_type:
@@ -345,6 +362,7 @@ class CompareSummary:
     entities_changed: int
     total_changes: int
     by_decision: dict[str, int] = field(default_factory=dict)
+    needs_renewal: int = 0
 
 
 @dataclass(slots=True)
@@ -907,6 +925,7 @@ def summarize(items: Sequence[CompareItem]) -> CompareSummary:
         entities_changed=len({item.entity.iri for item in items}),
         total_changes=len(items),
         by_decision=dict(sorted(by_decision.items())),
+        needs_renewal=sum(item.needs_renewal() for item in items),
     )
 
 
@@ -1022,7 +1041,12 @@ def _retained_bytes(result: CompareResult) -> int:
             + len(item.language or "")
             + len(item.batch_id or "")
         )
-        for value in (item.before, item.after):
+        superseded_edit = None
+        if item.supersedes is not None:
+            weight += 256
+            text_length += len(item.supersedes.change_id)
+            superseded_edit = item.supersedes.edited_value
+        for value in (item.before, item.after, superseded_edit):
             if value is not None:
                 text_length += (
                     len(value.value) + len(value.datatype or "") + len(value.language or "")

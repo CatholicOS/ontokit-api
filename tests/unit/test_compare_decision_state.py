@@ -1,0 +1,187 @@
+"""Review marks follow proposal content across compare snapshots."""
+
+import asyncio
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from ontokit.git.bare_repository import BareGitRepositoryService
+from ontokit.models import CompareDecision
+from ontokit.services.compare_decision_service import CompareDecisionService
+from tests.unit.test_compare_decisions import (
+    APPLY,
+    DECISIONS,
+    DRAFT,
+    ORIGINAL,
+    PROJECT_ID,
+    _decide,
+    _item,
+    _listing,
+    _target,
+)
+from tests.unit.test_compare_decisions import git as git
+from tests.unit.test_compare_decisions import project as project
+from tests.unit.test_compare_decisions import pull_requests as pull_requests
+from tests.unit.test_compare_decisions import store as store
+
+pytestmark = pytest.mark.usefixtures("project", "store")
+
+
+def _commit(git: BareGitRepositoryService, content: bytes) -> None:
+    git.commit_changes(
+        project_id=PROJECT_ID,
+        ontology_content=content,
+        filename="ontology.ttl",
+        message="Update proposals",
+        branch_name="draft",
+    )
+
+
+def _marks(client: TestClient) -> dict[str, dict]:
+    response = client.get(DECISIONS, params={"base": "main", "head": "draft", "limit": 500})
+    assert response.status_code == 200, response.text
+    return {mark["change_id"]: mark for mark in response.json()["items"]}
+
+
+def test_apply_keeps_499_accepted_changes_when_one_proposal_is_superseded(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+    pull_requests: AsyncMock,
+) -> None:
+    client, db = authed_client
+    draft = ORIGINAL + b':Contract <http://www.w3.org/2004/02/skos/core#definition> "Old"@en .\n'
+    draft += b"".join(f':Contract rdfs:label "Synonym {i}"@en .\n'.encode() for i in range(499))
+    _commit(git, draft)
+    first = _listing(client, limit=500)
+    assert len(first["items"]) == 500
+    _decide(
+        client,
+        first,
+        [{"change_id": item["change_id"], "decision": "accepted"} for item in first["items"]],
+    )
+    old = next(i for i in first["items"] if i["change_type"] == "definition_added")
+
+    _commit(git, draft.replace(b'"Old"@en', b'"New"@en'))
+    next_listing = _listing(client, limit=500)
+    new = next(i for i in next_listing["items"] if i["change_type"] == "definition_added")
+    _supersede(db, old["change_id"], new["change_id"])
+    listing = _listing(client, limit=500)
+    assert (
+        sum(
+            i["decision"] is not None and i["decision"]["state"] == "current"
+            for i in listing["items"]
+        )
+        == 499
+    )
+    assert _marks(client)[old["change_id"]]["state"] == "superseded"
+    replacement = next(i for i in listing["items"] if i["change_id"] == new["change_id"])
+    assert replacement["decision"] is None
+    assert replacement["supersedes"] == {
+        "change_id": old["change_id"],
+        "decision": "accepted",
+        "edited_value": None,
+    }
+    response = client.post(APPLY, json=_target(listing))
+    assert response.status_code == 201, response.text
+    assert response.json()["applied"] == 499
+    assert response.json()["left_out"] == {
+        "undecided": 1,
+        "stale": 0,
+        "superseded": 1,
+        "dependency_left_out": 0,
+    }
+    pull_requests.assert_awaited_once()
+
+
+def _supersede(db: AsyncMock, old_id: str, new_id: str) -> None:
+    async def write() -> None:
+        await CompareDecisionService(db).supersede(PROJECT_ID, "main", "draft", old_id, new_id)
+        await db.commit()
+
+    asyncio.run(write())
+
+
+def test_dependency_edit_stales_marks_and_needs_renewal_selects_live_rows(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+    pull_requests: AsyncMock,
+) -> None:
+    client, db = authed_client
+    draft = DRAFT + b':Lease a owl:Class ; rdfs:label "Lease"@en . :Contract rdfs:seeAlso :Lease .'
+    _commit(git, draft)
+    first = _listing(client)
+    old_label = next(i for i in first["items"] if i["after"]["value"] == "Lease")
+    edge = next(
+        i
+        for i in first["items"]
+        if i["after"]["value"].endswith("#Lease") and i["change_type"] == "edge_added"
+    )
+    french = _item(first, "fr")
+    spanish = _item(first, "es")
+    _decide(
+        client,
+        first,
+        [
+            {"change_id": i["change_id"], "decision": "accepted"}
+            for i in (old_label, edge, french, spanish)
+        ],
+    )
+
+    edited = draft.replace(b'"Lease"@en', b'"New Lease"@en').replace(
+        b'"Contrato"@es', b'"Nuevo"@es'
+    )
+    _commit(git, edited)
+    new = _item(_listing(client), "es")
+    _supersede(db, spanish["change_id"], new["change_id"])
+    marks = _marks(client)
+    assert marks[old_label["change_id"]]["state"] == "stale"
+    assert marks[edge["change_id"]]["state"] == "stale"
+    assert marks[french["change_id"]]["state"] == "current"
+    renewal = _listing(client, decision="needs_renewal")
+    assert {i["change_id"] for i in renewal["items"]} == {edge["change_id"], new["change_id"]}
+    response = client.post(APPLY, json=_target(renewal))
+    assert response.status_code == 201, response.text
+    assert response.json()["applied"] == 1
+    assert response.json()["left_out"]["stale"] == 2
+    pull_requests.assert_awaited_once()
+
+
+def test_legacy_null_fingerprint_keeps_independent_mark_current(
+    authed_client: tuple[TestClient, AsyncMock], git: BareGitRepositoryService, store: Session
+) -> None:
+    client, _ = authed_client
+    first = _listing(client)
+    change_id = _item(first, "es")["change_id"]
+    _decide(client, first, [{"change_id": change_id, "decision": "accepted"}])
+    mark = store.scalars(select(CompareDecision)).one()
+    mark.dependency_fingerprint = None
+    store.commit()
+    _commit(git, DRAFT + b':Party rdfs:comment "Unrelated" .')
+    assert _marks(client)[change_id]["state"] == "current"
+
+
+def test_apply_leaves_out_a_current_acceptance_with_an_unaccepted_dependency(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+    pull_requests: AsyncMock,
+) -> None:
+    client, _ = authed_client
+    _commit(git, DRAFT + b':Lease a owl:Class ; rdfs:label "Lease"@en .')
+    listing = _listing(client)
+    label = next(i for i in listing["items"] if i["after"]["value"] == "Lease")
+    _decide(
+        client,
+        listing,
+        [
+            {"change_id": i["change_id"], "decision": "accepted"}
+            for i in (label, _item(listing, "fr"))
+        ],
+    )
+    response = client.post(APPLY, json=_target(listing))
+    assert response.status_code == 201, response.text
+    assert response.json()["applied"] == 1
+    assert response.json()["left_out"]["dependency_left_out"] == 1
+    pull_requests.assert_awaited_once()

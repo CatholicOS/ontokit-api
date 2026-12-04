@@ -38,8 +38,8 @@ class CompareDecision(Base):
 
     Marks key on the refs as the client named them (usually branch names), so
     they survive new commits on the head. ``base_sha`` and ``head_sha`` record
-    the commits the reviewer saw; a mark is stale when either commit differs from the
-    reviewed snapshot, and one whose change no longer exists is orphaned.
+    the commits the reviewer saw. The change ID and dependency fingerprint
+    identify the reviewed content, and only an explicit revise links a replacement.
     """
 
     __tablename__ = "compare_decisions"
@@ -60,6 +60,8 @@ class CompareDecision(Base):
     decision: Mapped[str] = mapped_column(String(10))
     edited_value: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     comment: Mapped[str | None] = mapped_column(Text)
+    dependency_fingerprint: Mapped[dict[str, list[str]] | None] = mapped_column(JSON)
+    superseded_by: Mapped[str | None] = mapped_column(String(32))
     base_sha: Mapped[str] = mapped_column(String(64))
     head_sha: Mapped[str] = mapped_column(String(64))
     user_id: Mapped[str] = mapped_column(String(255))
