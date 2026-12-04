@@ -284,7 +284,7 @@ class CompareDecisionService:
             .returning(CompareDecision.decision, CompareDecision.edited_value)
         )
         row = result.one_or_none()
-        if row is None or row.decision == "pending":
+        if row is None:
             return None
         return SupersededDecision(change_id, row.decision, _value_from_json(row.edited_value))
 

@@ -10,7 +10,9 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column("compare_decisions", sa.Column("dependency_fingerprint", sa.JSON(), nullable=True))
+    op.add_column(
+        "compare_decisions", sa.Column("dependency_fingerprint", sa.JSON(), nullable=True)
+    )
     op.add_column("compare_decisions", sa.Column("superseded_by", sa.String(32), nullable=True))
 
 
