@@ -1256,7 +1256,12 @@ def test_orphan_preview_matches_conflict_without_writing(
             },
         )
     assert response.status_code == 409, response.text
-    assert response.json() == {"detail": {"code": "orphans_need_decision", "orphans": orphans}}
+    cascade = preview.json()["cascade"]
+    assert cascade["will_overwrite"] == {"accepted": 0, "rejected": 0}
+    assert cascade["changes"] > 0
+    assert response.json() == {
+        "detail": {"code": "orphans_need_decision", "orphans": orphans, "cascade": cascade}
+    }
     assert list(store.scalars(select(CompareDecision))) == []
 
 
@@ -1550,3 +1555,96 @@ def test_bulk_accept_checks_left_out_parent_link_then_reparents(
     assert moved.status_code == 200, moved.text
     assert moved.json()["head_sha"] != listing["head_sha"]
     assert _change(_listing(client), "Child")["decision"]["decision"] == "accepted"
+
+
+def _accept_child(client: TestClient, listing: dict) -> str:
+    child = _change(listing, "Child")["change_id"]
+    response = client.put(
+        DECISIONS,
+        json={
+            **_target(listing),
+            "decisions": [
+                {"change_id": item["change_id"], "decision": "accepted"}
+                for item in listing["items"]
+                if item["entity"]["iri"].endswith(("#Parent", "#Child"))
+            ],
+        },
+    )
+    assert response.status_code == 200, response.text
+    return child
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_cascade_overturning_accepted_mark_needs_overwrite(
+    orphan_review: tuple[TestClient, dict], store: Session, bulk: bool
+) -> None:
+    client, listing = orphan_review
+    child = _accept_child(client, listing)
+    parent = _change(listing, "Parent")
+    if bulk:
+        # Bulk selects only undecided changes, so reopen the parent's declaration first.
+        reopened = client.put(
+            DECISIONS,
+            json={
+                **_target(listing),
+                "decisions": [{"change_id": parent["change_id"], "decision": "pending"}],
+            },
+        )
+        assert reopened.status_code == 200, reopened.text
+    target = _target(listing)
+    filters = {"entity": [parent["entity"]["iri"]], "change_type": ["entity_added"]}
+    ask = {**target, "decision": "rejected"}
+
+    preview = client.post(
+        f"{DECISIONS}/preview",
+        json={**ask, "change_ids": [parent["change_id"]]},
+    ).json()
+    refused = preview["cascade"]
+    assert refused["will_overwrite"]["accepted"] >= 1
+
+    def write(**extra: object) -> object:
+        if bulk:
+            scope = {**filters, "decision": ["undecided", "accepted"]} if extra else filters
+            return client.post(
+                f"{DECISIONS}/bulk",
+                json={**ask, "filters": scope, "orphan_policy": "reject_descendants", **extra},
+            )
+        return client.put(
+            DECISIONS,
+            json={
+                **target,
+                "decisions": [{"change_id": parent["change_id"], "decision": "rejected"}],
+                "orphan_policy": "reject_descendants",
+                **extra,
+            },
+        )
+
+    marks_before = {r.change_id: r.decision for r in store.scalars(select(CompareDecision))}
+    response = write()
+    assert response.status_code == 409, response.text  # type: ignore[attr-defined]
+    detail = response.json()["detail"]  # type: ignore[attr-defined]
+    assert detail["code"] == "count_mismatch"
+    assert detail["cascade"] == refused
+    assert {r.change_id: r.decision for r in store.scalars(select(CompareDecision))} == marks_before
+    assert marks_before[child] == "accepted"
+
+    response = write(overwrite=True, **({"expected_count": 2} if bulk else {}))
+    assert response.status_code == 200, response.text  # type: ignore[attr-defined]
+    stored = {r.change_id: r.decision for r in store.scalars(select(CompareDecision))}
+    assert stored[child] == "rejected"
+
+
+def test_cascade_without_accepted_marks_needs_no_overwrite(
+    orphan_review: tuple[TestClient, dict],
+) -> None:
+    client, listing = orphan_review
+    parent = _change(listing, "Parent")
+    response = client.put(
+        DECISIONS,
+        json={
+            **_target(listing),
+            "decisions": [{"change_id": parent["change_id"], "decision": "rejected"}],
+            "orphan_policy": "reject_descendants",
+        },
+    )
+    assert response.status_code == 200, response.text

@@ -178,6 +178,13 @@ class _DecisionWrite(_DecisionTarget):
 
 class DecisionSetRequest(_DecisionWrite):
     decisions: list[DecisionEntry] = Field(min_length=1, max_length=500)
+    overwrite: bool = Field(
+        default=False,
+        description=(
+            "Confirms a reject_descendants cascade that would overturn accepted marks; "
+            "has no other effect on PUT."
+        ),
+    )
 
 
 class CompareFilterSet(BaseModel):
@@ -243,6 +250,18 @@ class DecisionOrphan(BaseModel):
     suggested_parents: list[OrphanParentSuggestion]
 
 
+class CascadeOverwrite(BaseModel):
+    accepted: int
+    rejected: int
+
+
+class DecisionCascade(BaseModel):
+    """What reject_descendants would write beyond the selection and its closure."""
+
+    changes: int
+    will_overwrite: CascadeOverwrite
+
+
 class DecisionPreviewResponse(BaseModel):
     will_change: int
     will_overwrite: int
@@ -251,6 +270,7 @@ class DecisionPreviewResponse(BaseModel):
     overrides_acceptances: list[DecisionPreviewMark]
     multi_parent_entities: int
     orphans: list[DecisionOrphan]
+    cascade: DecisionCascade | None = None
 
 
 class DecisionSetResponse(BaseModel):

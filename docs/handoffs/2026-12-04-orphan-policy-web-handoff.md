@@ -26,8 +26,11 @@ Rejecting a class a draft adds can leave its child classes without a parent. The
   "change_ids":["<id>","<id>","<id>"],
   "added_in_draft":true,"descendant_count":0,
   "surviving_parents":[],
-  "suggested_parents":[{"iri":"http://example.test/Animal","label":"Animal kingdom","reason":"parent of the rejected class"}]}]}
+  "suggested_parents":[{"iri":"http://example.test/Animal","label":"Animal kingdom","reason":"parent of the rejected class"}]}],
+ "cascade":{"changes":3,"will_overwrite":{"accepted":0,"rejected":0}}}
 ```
+
+`cascade` (new, nullable) previews `reject_descendants`: `changes` counts the extra changes it writes, and `will_overwrite.accepted` counts accepted marks it would overturn. When `accepted` is above zero, warn the reviewer and send `overwrite: true` with the write. `cascade` is null when the policy cannot apply (an orphan is an existing class, or the write is an acceptance). The 409 `orphans_need_decision` body carries the same `cascade` key.
 
 `surviving_parents` is always empty for a reported orphan. `reason` is `"parent of the rejected class"` or `"parent in the base ontology"`. `suggested_parents` can be empty; then the reviewer must supply `orphan_parent`.
 
@@ -39,6 +42,7 @@ Rejecting a class a draft adds can leave its child classes without a parent. The
 |---|---|
 | `orphan_policy` | `reject_descendants`, `reparent`, `leave_undecided` |
 | `orphan_parent` | class IRI; allowed only with `reparent`; omitted means each orphan's first suggestion |
+| `overwrite` | PUT only (bulk already has it); `true` confirms a `reject_descendants` cascade that overturns accepted marks |
 
 Without a policy, when orphans exist (also when accepting a child whose only parent is rejected):
 
@@ -64,6 +68,7 @@ Success: `200 {"updated":10,"closure_applied":9}`. `reparent` also returns `"hea
 | 409 | `{code:"orphans_need_decision", orphans}` |
 | 409 | `{code:"closure_rejected", reverses_rejections}` (resend with `reverse_rejections: true`) |
 | 409 | `{code:"count_mismatch", will_overwrite}` (bulk with `overwrite`) |
+| 409 | `{code:"count_mismatch", will_overwrite, cascade:{changes, will_overwrite:{accepted, rejected}}}` when `reject_descendants` would overturn accepted marks without `overwrite: true`; resend with it |
 | 409 | `{message, base_sha, head_sha}` when refs moved; reload and retry |
 | 409 | `"The compared refs moved."` when a reparent commit lost a race |
 | 413 | compare too large (string) |
