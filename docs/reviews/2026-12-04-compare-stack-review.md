@@ -115,6 +115,21 @@ The apply snapshot covers the resolved commits and current change decisions, inc
 - **503** · Review branch creation or commit failed before PR allocation.
 
 
+### Populated-ledger performance follow-up
+
+PostgreSQL compare reads use one consistent transaction snapshot. Committed writes to the decision, proposal, translation, or generated-entity ledgers advance a project revision. Each compare page reuses the sorted origin and decision state while that revision and the compared refs match, and reads full reviewer marks only for visible changes. The immutable diff and these prepared results share the existing 128 MiB estimated cache budget. Cursor semantics and the 8 MiB response limit still apply.
+
+A 100-page traversal of 50,000 synthetic annotation additions, with 50,000 proposal rows and 25,000 stored decisions, used a real bare Git repository and PostgreSQL 17 on an Intel Core 7 240H. The cold figure starts with an empty compare cache. The timings are request times through ASGI at 500 changes per page.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Cold first page | 4.031 s | 2.681 s |
+| Warm median | 1.820 s | 0.015 s |
+| Slowest warm page | 2.075 s | 0.185 s |
+| Full traversal | 185.046 s | 4.415 s |
+| Ledger ORM rows hydrated on a warm page | 75,000 | 250 |
+
+
 ## Verification and remaining work
 
 | Gate on code tip `6b38ebff` | Result |

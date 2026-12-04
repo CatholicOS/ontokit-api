@@ -60,9 +60,13 @@ from ontokit.services.compare_service import (
     compare_cache,
     compare_graphs,
     page_items,
+    summarize,
 )
 from ontokit.services.compare_service import (
     CompareItem as CompareItemData,
+)
+from ontokit.services.compare_service import (
+    CompareSummary as CompareSummaryData,
 )
 from ontokit.services.ontology import FORMAT_MAP
 from ontokit.services.project_service import get_project_service
@@ -145,6 +149,7 @@ class _Comparison:
     items: list[CompareItemData]
     filename: str = ""
     base_is_branch: bool = False
+    page_summary: CompareSummaryData | None = None
 
 
 async def _comparison(
@@ -156,6 +161,7 @@ async def _comparison(
     head: str,
     *,
     require_editor: bool = False,
+    page_snapshot: bool = False,
 ) -> _Comparison:
     """Check access, resolve both refs, and return the origin-tagged items."""
     project = await get_project_service(db).get(project_id, user)
@@ -172,6 +178,15 @@ async def _comparison(
         )
     except ValueError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+
+    head_branch = head if head_is_branch else None
+    decisions = CompareDecisionService(db)
+    revision = await decisions.ledger_revision(project_id) if page_snapshot else None
+    page_key = (str(project_id), filename, base_sha, head_sha, base, head, head_branch or "")
+    if revision is not None:
+        cached = compare_cache.get(page_key)
+        if cached is not None and cached.ledger_revision == revision:
+            return _Comparison(base_sha, head_sha, cached.items, page_summary=cached.page_summary)
 
     try:
         async with _compute_slots:
@@ -190,9 +205,14 @@ async def _comparison(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "The ontology could not be parsed at one ref"
         ) from exc
 
-    items = await StatementOriginService(db).tag(
-        project_id, result, head_branch=head if head_is_branch else None
-    )
+    items = await StatementOriginService(db).tag(project_id, result, head_branch=head_branch)
+    if revision is not None:
+        items = await decisions.apply_states(items, project_id, base, head)
+        page_summary = summarize(items)
+        compare_cache.put(
+            page_key, CompareResult(items, ledger_revision=revision, page_summary=page_summary)
+        )
+        return _Comparison(base_sha, head_sha, items, page_summary=page_summary)
     return _Comparison(
         base_sha,
         head_sha,
@@ -231,11 +251,19 @@ async def compare_refs(
     A cursor is bound to the commits and filters it was issued for. A moved
     ref or a changed origin or decision filter result requires a fresh page.
     """
-    comparison = await _comparison(project_id, db, git, user, base, head)
-    marks = await CompareDecisionService(db).load(project_id, base, head)
-    items = CompareDecisionService.apply(
-        comparison.items, marks, comparison.base_sha, comparison.head_sha
+    page_snapshot = db.get_bind().dialect.name == "postgresql"
+    if page_snapshot:
+        # The revision, overlay, and full page marks must share a snapshot.
+        # Otherwise a commit between those reads could cache mismatched counts.
+        await db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+    comparison = await _comparison(
+        project_id, db, git, user, base, head, page_snapshot=page_snapshot
     )
+    decisions = CompareDecisionService(db)
+    items = comparison.items
+    if not page_snapshot:
+        marks = await decisions.load(project_id, base, head)
+        items = decisions.apply(items, marks, comparison.base_sha, comparison.head_sha)
 
     filters = CompareFilters(
         change_type=change_type or (),
@@ -252,12 +280,21 @@ async def compare_refs(
             filters=filters,
             limit=limit,
             cursor=cursor,
+            summary=comparison.page_summary,
         )
     except StaleCompareCursor as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     except InvalidCompareCursor as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
 
+    if page_snapshot:
+        marks = await decisions.load(
+            project_id,
+            base,
+            head,
+            change_ids=[item.change_id for item in page.items if item.decision],
+        )
+        page.items = decisions.apply(page.items, marks, comparison.base_sha, comparison.head_sha)
     pull_request = await _find_apply_request(db, project_id, base, head)
     summary = CompareSummary.model_validate(page.summary)
     if pull_request is not None:

@@ -21,6 +21,7 @@ import threading
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
+from itertools import chain
 from typing import Literal as TypingLiteral
 from typing import NamedTuple
 
@@ -198,6 +199,8 @@ class CompareResult:
     added_entities: dict[str, dict[str, list[str]]] = field(default_factory=dict)
     multi_valued_slots: set[StatementSlot] = field(default_factory=set)
     translation_digests: dict[str, str] = field(default_factory=dict)
+    ledger_revision: int | None = None
+    page_summary: CompareSummary | None = None
 
 
 @dataclass(slots=True)
@@ -414,19 +417,30 @@ def _local_name(iri: str) -> str:
     return tail or iri
 
 
-def _display_label(graph: Graph, iri: str) -> str | None:
-    subject = URIRef(iri)
-    best: tuple[int, str] | None = None
+def _display_labels(graph: Graph, iris: set[str]) -> dict[str, str]:
+    """Use predicate scans for large diffs and subject lookups for sparse ones."""
+    if not iris:
+        return {}
+
+    best: dict[str, tuple[int, str]] = {}
     for predicate, base_rank in ((RDFS.label, 0), (SKOS.prefLabel, 3)):
-        for obj in graph.objects(subject, predicate):
+        if len(iris) * 8 < len(graph):
+            pairs = ((iri, obj) for iri in iris for obj in graph.objects(URIRef(iri), predicate))
+        else:
+            pairs = (
+                (str(subject), obj)
+                for subject, obj in graph.subject_objects(predicate)
+                if isinstance(subject, URIRef) and str(subject) in iris
+            )
+        for iri, obj in pairs:
             if not isinstance(obj, RDFLiteral):
                 continue
             language = (obj.language or "").lower()
             rank = base_rank + (0 if language == "en" else 1 if not language else 2)
             candidate = (rank, str(obj))
-            if best is None or candidate < best:
-                best = candidate
-    return best[1] if best else None
+            if iri not in best or candidate < best[iri]:
+                best[iri] = candidate
+    return {iri: label for iri, (_, label) in best.items() if label}
 
 
 # --- classification -------------------------------------------------------
@@ -505,6 +519,9 @@ def compare_graphs(base: Graph, head: Graph, *, max_changes: int | None = None) 
     head_types = _declared_types(head)
     new_entities = head_types.keys() - base_types.keys()
     gone_entities = base_types.keys() - head_types.keys()
+    changed_iris = {statement.subject for statement in chain(removed, added)}
+    head_labels = _display_labels(head, changed_iris - gone_entities)
+    base_labels = _display_labels(base, changed_iris - head_labels.keys())
 
     entities: dict[str, CompareEntity] = {}
 
@@ -515,8 +532,7 @@ def compare_graphs(base: Graph, head: Graph, *, max_changes: int | None = None) 
         if iri.startswith(AXIOM_IRI_PREFIX):
             made = CompareEntity(iri, "axiom", "Anonymous axiom")
         else:
-            graph = base if iri in gone_entities else head
-            label = _display_label(graph, iri) or _display_label(base, iri) or _local_name(iri)
+            label = head_labels.get(iri) or base_labels.get(iri) or _local_name(iri)
             made = CompareEntity(iri, head_types.get(iri) or base_types.get(iri), label)
         entities[iri] = made
         return made
@@ -731,9 +747,22 @@ def page_items(
     filters: CompareFilters,
     limit: int,
     cursor: str | None,
+    summary: CompareSummary | None = None,
 ) -> ComparePage:
     """Filter and page items; the summary always covers the whole comparison."""
-    matching = [item for item in items if filters.matches(item)]
+    matching = (
+        [item for item in items if filters.matches(item)]
+        if any(
+            (
+                filters.change_type,
+                filters.language,
+                filters.origin,
+                filters.entity_type,
+                filters.decision,
+            )
+        )
+        else items
+    )
     membership = None
     if filters.origin or filters.decision:
         membership = hashlib.sha256(
@@ -748,7 +777,10 @@ def page_items(
         else None
     )
     return ComparePage(
-        items=page, total=len(matching), summary=summarize(items), next_cursor=next_cursor
+        items=list(page),
+        total=len(matching),
+        summary=summary or summarize(items),
+        next_cursor=next_cursor,
     )
 
 
@@ -766,6 +798,7 @@ def _retained_bytes(result: CompareResult) -> int:
             + len(item.entity.label)
             + len(item.property)
             + len(item.language or "")
+            + len(item.batch_id or "")
         )
         for value in (item.before, item.after):
             if value is not None:
@@ -775,6 +808,14 @@ def _retained_bytes(result: CompareResult) -> int:
         weight += 512 + 4 * text_length
     for iri, facts in result.added_entities.items():
         weight += 256 + 4 * (len(iri) + sum(len(v) for values in facts.values() for v in values))
+    if result.page_summary is not None:
+        for counts in (
+            result.page_summary.by_change_type,
+            result.page_summary.by_language,
+            result.page_summary.by_origin,
+            result.page_summary.by_decision,
+        ):
+            weight += 256 + sum(128 + 4 * len(key) for key in counts)
     return weight
 
 

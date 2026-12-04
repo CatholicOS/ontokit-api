@@ -102,13 +102,21 @@ class StatementOriginService:
         items = result.items
         if not items:
             return items
-        subjects = sorted({i.entity.iri for i in items})
-
-        exact: dict[tuple[str, str], AIProposedStatement] = {}
-        slots: dict[StatementSlot, dict[str, AIProposedStatement]] = defaultdict(dict)
-        if subjects and head_branch is not None:
-            rows = await self._db.scalars(
-                select(AIProposedStatement)
+        exact: dict[tuple[str, str], UUID] = {}
+        slots: dict[StatementSlot, tuple[str, UUID] | None] = {}
+        if head_branch is not None:
+            subjects = sorted({i.entity.iri for i in items})
+            rows = await self._db.execute(
+                select(
+                    AIProposedStatement.action,
+                    AIProposedStatement.statement_hash,
+                    AIProposedStatement.batch_id,
+                    AIProposedStatement.subject,
+                    AIProposedStatement.predicate,
+                    AIProposedStatement.object_kind,
+                    AIProposedStatement.language,
+                    AIProposedStatement.datatype,
+                )
                 .where(
                     AIProposedStatement.project_id == project_id,
                     AIProposedStatement.branch == head_branch,
@@ -117,11 +125,12 @@ class StatementOriginService:
                 .order_by(AIProposedStatement.created_at, AIProposedStatement.id)
             )
             # Ascending order: the newest proposal for a key wins.
-            for row in rows:
-                exact[(row.action, row.statement_hash)] = row
-                if row.action == "add":
-                    slot = row.subject, row.predicate, row.object_kind, row.language, row.datatype
-                    slots[slot][row.statement_hash] = row
+            for action, digest, batch, subject, predicate, kind, language, datatype in rows:
+                exact[action, digest] = batch
+                if action == "add":
+                    slot = subject, predicate, kind, language, datatype
+                    previous = slots.get(slot, (digest, batch))
+                    slots[slot] = (digest, batch) if previous and previous[0] == digest else None
 
         translated: set[tuple[str, str, str, str, str]] = set()
         literal_subjects = sorted(
@@ -154,24 +163,21 @@ class StatementOriginService:
             resolved_entities = await AIOriginService(self._db).resolve(
                 project_id, result.added_entities
             )
-        fallback = apply_origins(items, resolved_entities)
+        fallback = apply_origins(items, resolved_entities) if resolved_entities else items
 
         tagged: list[CompareItem] = []
         for item, entity_tagged in zip(items, fallback, strict=True):
             key = _item_statement(item)
-            proposal = exact.get(key) if key is not None else None
-            if proposal is not None:
-                tagged.append(replace(item, origin="ai", batch_id=str(proposal.batch_id)))
+            batch = exact.get(key) if key is not None else None
+            if batch is not None:
+                tagged.append(replace(item, origin="ai", batch_id=str(batch)))
                 continue
             after = item.after
             if key is not None and key[0] == "add" and after is not None:
                 slot = item.entity.iri, item.property, after.kind, after.language, after.datatype
-                candidates = slots.get(slot)
-                if candidates and len(candidates) == 1 and slot not in result.multi_valued_slots:
-                    (slot_row,) = candidates.values()
-                    tagged.append(
-                        replace(item, origin="ai_edited", batch_id=str(slot_row.batch_id))
-                    )
+                candidate = slots.get(slot)
+                if candidate is not None and slot not in result.multi_valued_slots:
+                    tagged.append(replace(item, origin="ai_edited", batch_id=str(candidate[1])))
                     continue
                 if after.kind == "literal" and after.language is not None:
                     digest = result.translation_digests.get(item.change_id)

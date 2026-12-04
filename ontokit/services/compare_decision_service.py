@@ -12,12 +12,13 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ontokit.models.compare_decision import CompareDecision
+from ontokit.models.compare_decision import DECISIONS, CompareDecision, CompareLedgerRevision
 from ontokit.services.compare_service import ChangeValue, CompareItem, DecisionMark, rdf_literal
 
 # Rows per upsert statement: 10 columns each stays far below asyncpg's
 # 32,767-parameter limit.
 _UPSERT_CHUNK = 1_000
+_PAGE_MARKS = {decision: DecisionMark(decision) for decision in DECISIONS}
 _EDITABLE_TYPES = frozenset(
     {
         "label_added",
@@ -73,6 +74,33 @@ class CompareDecisionService:
     def __init__(self, db: AsyncSession) -> None:
         self._db = db
 
+    async def ledger_revision(self, project_id: UUID) -> int:
+        return (
+            await self._db.scalar(
+                select(CompareLedgerRevision.generation).where(
+                    CompareLedgerRevision.project_id == project_id
+                )
+            )
+            or 0
+        )
+
+    async def apply_states(
+        self, items: list[CompareItem], project_id: UUID, base_ref: str, head_ref: str
+    ) -> list[CompareItem]:
+        """Overlay only the small decision states needed for filtering and totals."""
+        rows = await self._db.execute(
+            select(CompareDecision.change_id, CompareDecision.decision).where(
+                CompareDecision.project_id == project_id,
+                CompareDecision.base_ref == base_ref,
+                CompareDecision.head_ref == head_ref,
+            )
+        )
+        states = {change_id: _PAGE_MARKS[decision] for change_id, decision in rows}
+        return [
+            replace(item, decision=mark) if (mark := states.get(item.change_id)) else item
+            for item in items
+        ]
+
     async def load(
         self,
         project_id: UUID,
@@ -81,7 +109,10 @@ class CompareDecisionService:
         *,
         cursor: str | None = None,
         limit: int | None = None,
+        change_ids: Sequence[str] | None = None,
     ) -> list[CompareDecision]:
+        if change_ids is not None and not change_ids:
+            return []
         query = select(CompareDecision).where(
             CompareDecision.project_id == project_id,
             CompareDecision.base_ref == base_ref,
@@ -91,6 +122,8 @@ class CompareDecisionService:
             query = query.where(CompareDecision.change_id > cursor)
         if limit is not None:
             query = query.order_by(CompareDecision.change_id).limit(limit)
+        if change_ids is not None:
+            query = query.where(CompareDecision.change_id.in_(change_ids))
         return list(await self._db.scalars(query.execution_options(populate_existing=True)))
 
     @staticmethod

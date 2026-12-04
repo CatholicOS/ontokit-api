@@ -12,7 +12,7 @@ from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import Select, create_engine, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
@@ -99,7 +99,14 @@ def store(authed_client: tuple[TestClient, AsyncMock]) -> Iterator[Session]:
                 return []
             return db.scalars(statement, *args, **kwargs)
 
-        mock_session.execute.side_effect = db.execute
+        def execute(statement, *args, **kwargs):  # type: ignore[no-untyped-def]
+            if isinstance(statement, Select):
+                froms = {f.name for f in statement.get_final_froms() if hasattr(f, "name")}
+                if "ai_proposed_statements" in froms:
+                    return []
+            return db.execute(statement, *args, **kwargs)
+
+        mock_session.execute.side_effect = execute
         mock_session.scalars = AsyncMock(side_effect=scalars)
         mock_session.get_bind = MagicMock(return_value=db.get_bind())
         mock_session.commit.side_effect = db.commit

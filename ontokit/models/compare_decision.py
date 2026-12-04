@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -19,6 +20,17 @@ from sqlalchemy.orm import Mapped, mapped_column
 from ontokit.core.database import Base
 
 DECISIONS = ("accepted", "rejected", "pending")
+
+
+class CompareLedgerRevision(Base):
+    """Transactional revision of the ledgers that determine a project's compare pages."""
+
+    __tablename__ = "compare_ledger_revisions"
+
+    project_id: Mapped[UUID] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True
+    )
+    generation: Mapped[int] = mapped_column(BigInteger)
 
 
 class CompareDecision(Base):
