@@ -27,6 +27,8 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
+from fastapi import Request
+
 OPT_IN = "ONTOKIT_SMOKE_AUTH_BYPASS"
 BIND_HOST = "127.0.0.1"
 # Set by hosting platforms and by this project's production deployment.
@@ -117,7 +119,6 @@ def main(argv: list[str]) -> int:
     port = int(argv[1]) if len(argv) > 1 else 8710
 
     import uvicorn
-    from fastapi import Request
 
     from ontokit.core import auth
     from ontokit.main import app
