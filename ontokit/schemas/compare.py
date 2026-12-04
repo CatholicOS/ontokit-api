@@ -256,3 +256,45 @@ class ApplyResponse(BaseModel):
     pull_request_number: int
     pull_request_id: str
     already_existed: bool = Field(description="The pull request was reused or refreshed.")
+
+
+ReviewDirection = Literal["next", "prev"]
+ReviewNodeStatus = Literal["added", "removed", "changed", "moved", "moved_from", "unchanged"]
+
+
+class CompareUnplacedCounts(BaseModel):
+    matching: int
+    undecided: int
+
+
+class CompareTreeCounts(CompareUnplacedCounts):
+    self_matching: int
+    self_undecided: int
+
+
+class CompareTreeNode(BaseModel):
+    iri: str
+    label: str
+    entity_type: str
+    status: ReviewNodeStatus
+    moved_from: list[str]
+    moved_to: list[str]
+    has_children: bool
+    counts: CompareTreeCounts
+
+
+class CompareTreeResponse(BaseModel):
+    base_sha: str
+    head_sha: str
+    parent: str | None
+    nodes: list[CompareTreeNode]
+    unplaced: CompareUnplacedCounts | None = None
+
+
+class CompareLocateResponse(BaseModel):
+    paths: list[list[str]]
+
+
+class CompareNextResponse(BaseModel):
+    change: CompareItem | None
+    path: list[str]
