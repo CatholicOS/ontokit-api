@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import ModuleType
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from uuid import UUID
 
 import pytest
@@ -20,6 +20,7 @@ from ontokit.api.routes.compare import get_git
 from ontokit.git.bare_repository import BareGitRepositoryService
 from ontokit.main import app
 from ontokit.models import CompareDecision
+from ontokit.models.branch_metadata import BranchMetadata
 from ontokit.services.compare_service import compare_cache
 
 PROJECT_ID = UUID("12345678-1234-5678-1234-567812345678")
@@ -363,7 +364,8 @@ class TestApplyRoute:
         git: BareGitRepositoryService,
         pull_requests: AsyncMock,
     ) -> None:
-        client, _ = authed_client
+        client, session = authed_client
+        session.add = Mock()
         listing = _listing(client)
         spanish, french = _item(listing, "es"), _item(listing, "fr")
         edge = next(i for i in listing["items"] if i["change_type"] == "edge_added")
@@ -398,6 +400,33 @@ class TestApplyRoute:
         assert values == [("es", "Contrato"), ("fr", "Contrat juridique")]
         repo = git.get_repository(PROJECT_ID)
         assert repo.get_branch_commit_hash(data["branch"]) == data["commit_sha"]
+        owners = [
+            call.args[0]
+            for call in session.add.call_args_list
+            if isinstance(call.args[0], BranchMetadata)
+        ]
+        assert [(o.project_id, o.branch_name, o.created_by_id) for o in owners] == [
+            (PROJECT_ID, data["branch"], "test-user-id")
+        ]
+
+    def test_oversized_result_is_refused_before_any_branch(
+        self,
+        authed_client: tuple[TestClient, AsyncMock],
+        git: BareGitRepositoryService,
+        pull_requests: AsyncMock,
+    ) -> None:
+        client, _ = authed_client
+        listing = _listing(client)
+        _decide(
+            client,
+            listing,
+            [{"change_id": _item(listing, "es")["change_id"], "decision": "accepted"}],
+        )
+        with patch("ontokit.api.routes.compare.MAX_REVIEW_RESULT_BYTES", 10):
+            response = client.post(APPLY, json=_target(listing))
+        assert response.status_code == 413, response.text
+        pull_requests.assert_not_awaited()
+        assert [b.name for b in git.list_branches(PROJECT_ID)] == ["draft", "main"]
 
     def test_nothing_accepted(
         self,

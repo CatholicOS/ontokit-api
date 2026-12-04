@@ -178,3 +178,18 @@ def test_turtle_uses_stable_prefixes_when_input_order_changes() -> None:
     two = _graph("\n".join(reversed(statements)))
     assert isomorphic(one, two)
     assert serialize_deterministic(one) == serialize_deterministic(two)
+
+
+def test_apply_keeps_unchanged_repeated_and_cyclic_blank_structures() -> None:
+    from rdflib.compare import isomorphic
+
+    quirks = (
+        ':A :p [ :name "name" ], [ :name "name" ] .\n'
+        '_:a :p _:b . _:b :p _:a ; :name "loop" .\n'
+        ":B :p [ :q [ :r 1 ], [ :r 1 ] ] .\n"
+    )
+    base = _graph(PREFIXES + quirks)
+    head = _graph(PREFIXES + quirks + ':A rdfs:label "A"@en ; :p [ :name "new" ] .')
+    items = compare_graphs(base, head).items
+    assert {i.change_type for i in items} == {"label_added", "edge_added"}
+    assert isomorphic(apply_accepted(base, head, items), head)

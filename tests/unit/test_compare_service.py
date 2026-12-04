@@ -496,3 +496,38 @@ def test_oversized_blank_value_fails_with_a_resource_limit(monkeypatch: pytest.M
     )
     with pytest.raises(CompareTooLarge, match="blank-node rendering"):
         compare_graphs(base, head)
+
+
+_QUIRKS = (
+    ':A :p [ :name "name" ], [ :name "name" ] .\n'
+    '_:a :p _:b . _:b :p _:a ; :name "loop" .\n'
+    ":B :p [ :q [ :r 1 ], [ :r 1 ] ] .\n"
+)
+
+
+def test_unchanged_repeated_and_cyclic_blank_structures_do_not_block_review() -> None:
+    base = _graph(PREFIXES + _QUIRKS)
+    head = _graph(PREFIXES + _QUIRKS + ':A rdfs:label "A"@en .')
+    items = compare_graphs(base, head).items
+    assert [(i.change_type, i.language) for i in items] == [("label_added", "en")]
+
+
+def test_a_changed_unrooted_cycle_is_still_refused() -> None:
+    base = _graph(PREFIXES + '_:a :p _:b . _:b :p _:a ; :name "loop" .')
+    head = _graph(PREFIXES + '_:a :p _:b . _:b :p _:a ; :name "changed" .')
+    with pytest.raises(ValueError, match="unrooted cyclic"):
+        compare_graphs(base, head)
+
+
+def test_a_rewired_unrooted_cycle_is_refused() -> None:
+    base = _graph(PREFIXES + "_:a :p _:b . _:b :q _:a .")
+    head = _graph(PREFIXES + "_:a :p _:b . _:b :q _:b . _:a :q _:a .")
+    with pytest.raises(ValueError, match="unrooted cyclic"):
+        compare_graphs(base, head)
+
+
+def test_removing_one_of_two_repeated_blank_edges_is_refused() -> None:
+    base = _graph(PREFIXES + ':A :p [ :name "name" ], [ :name "name" ] .')
+    head = _graph(PREFIXES + ':A :p [ :name "name" ] .')
+    with pytest.raises(ValueError, match="repeated indistinguishable"):
+        compare_graphs(base, head)

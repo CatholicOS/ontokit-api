@@ -20,6 +20,7 @@ from ontokit.core.auth import RequiredUser
 from ontokit.core.database import get_db
 from ontokit.core.limits import MAX_TURTLE_PAYLOAD_BYTES
 from ontokit.git import GitRepositoryService, get_git_service, serialize_deterministic
+from ontokit.models.branch_metadata import BranchMetadata
 from ontokit.schemas.compare import DraftIntakeResponse
 from ontokit.services.branch_lock import branch_write_lock
 from ontokit.services.change_history_reconciler import enqueue_change_history
@@ -213,6 +214,14 @@ async def create_draft(
         try:
             await asyncio.to_thread(git.create_branch, project_id, branch, base_sha)
             created = True
+            db.add(
+                BranchMetadata(
+                    project_id=project_id,
+                    branch_name=branch,
+                    created_by_id=user.id,
+                    created_by_name=user.name,
+                )
+            )
             commit = await asyncio.to_thread(
                 lambda: git.commit_changes(
                     project_id=project_id,

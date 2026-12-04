@@ -109,12 +109,13 @@ With a `decision` filter, offset cursors can skip or repeat items when marks cha
 
 `POST /api/v1/projects/{project_id}/compare/apply` takes `{base, head, base_sha, head_sha, title?, description?}` and returns 201 with `{branch, commit_sha, applied, pull_request_number, pull_request_id}`.
 
-The server starts from the base commit and applies every `accepted` change, removals first and then additions. An addition copies its statement from the head, with blank-node structures included, or uses the reviewer's edited value. An accepted `entity_removed` removes every statement about the entity. The server serializes the result deterministically, commits it to `review/<head>-<8 hex>` from the base commit, and opens a pull request into `base` through the normal pull request service. Merge, locks, and change history follow the existing path. Rejected, pending, and undecided changes stay out.
+The server starts from the base commit and applies every `accepted` change, removals first and then additions. An addition copies its statement from the head, with blank-node structures included, or uses the reviewer's edited value. An accepted `entity_removed` removes every statement about the entity. The server serializes the result deterministically, commits it to `review/<head>-<8 hex>` from the base commit, and opens a pull request into `base` through the normal pull request service. Merge, locks, and change history follow the existing path. Rejected, pending, and undecided changes stay out. The caller owns the new review branch, so an editor can delete it like any branch they created.
 
 | Code | When |
 |---|---|
 | 403 | The caller is below editor. |
 | 409 | `base` or `head` moved since `base_sha` and `head_sha`, or an accepted change no longer matches the head. |
+| 413 | The applied ontology would exceed the 50 MiB review limit. Nothing is written. |
 | 422 | No accepted changes; `base` is not a branch; the project is not stored as Turtle; or an accepted change depends on an `entity_added` that is not accepted (`detail.missing_entity_changes` lists those IDs). |
 | 503 | The review branch could not be created. If opening the pull request fails, the branch is removed and that error is returned. |
 
@@ -129,7 +130,7 @@ The server starts from the base commit and applies every `accepted` change, remo
 | `base` | no | Branch to draft from; default branch if omitted. |
 | `model` | no | Name of the model that produced the draft, stored with each proposal. |
 
-The server parses the file, normalizes it through the deterministic Turtle serializer, and commits it to `draft/<name>-<first 8 hex of batch_id>`. It records every added and removed statement under one `batch_id`, and returns:
+The server parses the file, normalizes it through the deterministic Turtle serializer, and commits it to `draft/<name>-<first 8 hex of batch_id>`. It records every added and removed statement under one `batch_id`, records the caller as the branch's owner, and returns:
 
 ```json
 {"branch": "draft/spanish-labels-1a2b3c4d", "base": "main", "base_sha": "…", "head_sha": "…",
@@ -152,8 +153,10 @@ The server parses the file, normalizes it through the deterministic Turtle seria
 |---|---|
 | 404 | Unknown project, no history, an unresolvable ref, or no ontology file at a ref. |
 | 409 | The cursor was issued for other commits: a ref moved. Restart from the first page. |
-| 413 | More than 250,000 changed statements. |
-| 422 | Bad parameters, a malformed cursor or one issued for other filters, or an ontology that does not parse. |
+| 413 | More than 250,000 changed statements, or a blank structure past the depth or size limit. |
+| 422 | Bad parameters, a malformed cursor or one issued for other filters, an ontology that does not parse, or a blank-node structure the server cannot match (see below). |
+
+The server matches blank nodes by content. It answers 422 when it cannot pin a change to one structure: a change to repeated identical blank structures, a change to a blank-node loop that no named entity reaches, or any loop reached from a named entity. It answers 413 for a blank structure deeper than 200 levels or larger than 1 MiB once rendered. Unchanged repeated structures and unchanged unreached loops compare normally and survive apply.
 
 ## Cost
 

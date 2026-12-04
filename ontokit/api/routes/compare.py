@@ -22,6 +22,7 @@ from ontokit.core.database import get_db
 from ontokit.core.limits import MAX_TURTLE_PAYLOAD_BYTES
 from ontokit.git import GitRepositoryService, get_git_service, serialize_deterministic
 from ontokit.git.bare_repository import BranchHeadMismatchError
+from ontokit.models.branch_metadata import BranchMetadata
 from ontokit.models.compare_decision import CompareDecision
 from ontokit.models.pull_request import PRStatus, PullRequest
 from ontokit.schemas.compare import (
@@ -90,6 +91,8 @@ MAX_COMPARE_CHANGES = 250_000
 # Page size cap: the response cap for one call.
 MAX_COMPARE_PAGE = 500
 MAX_REVIEW_SOURCE_BYTES = MAX_TURTLE_PAYLOAD_BYTES
+# An applied review must stay small enough for compare to read it back.
+MAX_REVIEW_RESULT_BYTES = MAX_REVIEW_SOURCE_BYTES
 MAX_COMPARE_RESPONSE_BYTES = 8 * 1024 * 1024
 # Parsing two ontologies is CPU-heavy; bound concurrent fresh computations per process.
 _compute_slots = asyncio.Semaphore(2)
@@ -511,7 +514,10 @@ def _build_review(
     filename = comparison.filename
     base_graph = parse_review_graph(repo.read_file(comparison.base_sha, filename), filename)
     head_graph = parse_review_graph(repo.read_file(comparison.head_sha, filename), filename)
-    return serialize_deterministic(apply_accepted(base_graph, head_graph, accepted)).encode()
+    content = serialize_deterministic(apply_accepted(base_graph, head_graph, accepted)).encode()
+    if len(content) > MAX_REVIEW_RESULT_BYTES:
+        raise CompareTooLarge("The applied ontology would exceed the 50 MiB review limit.")
+    return content
 
 
 async def _find_apply_request(
@@ -653,6 +659,8 @@ async def apply_accepted_changes(
                 )
             except ApplyError as exc:
                 raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+            except CompareTooLarge as exc:
+                raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, str(exc)) from exc
             await _require_current_refs(git, project_id, request.base, request.head, comparison)
             current_marks = await CompareDecisionService(db).load(
                 project_id, request.base, request.head
@@ -684,6 +692,14 @@ async def apply_accepted_changes(
                         git.create_branch, project_id, branch, comparison.base_sha
                     )
                     created = True
+                    db.add(
+                        BranchMetadata(
+                            project_id=project_id,
+                            branch_name=branch,
+                            created_by_id=user.id,
+                            created_by_name=user.name,
+                        )
+                    )
                 commit = await asyncio.to_thread(
                     lambda: git.commit_changes(
                         project_id=project_id,
