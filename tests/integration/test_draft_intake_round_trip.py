@@ -147,7 +147,7 @@ async def test_review_applies_only_accepted_changes_as_a_pull_request(project_id
             f"/api/v1/projects/{project_id}/compare/decisions/bulk",
             json={**target, "filters": {"language": ["es"]}, "decision": "accepted"},
         )
-        assert spanish.json() == {"updated": 2}
+        assert spanish.json() == {"updated": 2, "closure_applied": 0}
         lease = [i for i in listing["items"] if i["entity"]["label"] == "Lease"]
         rejected = await client.put(
             f"/api/v1/projects/{project_id}/compare/decisions",

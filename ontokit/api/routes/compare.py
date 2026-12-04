@@ -201,6 +201,7 @@ async def _comparison(
     *,
     require_editor: bool = False,
     page_snapshot: bool = False,
+    hierarchy_only: bool = False,
 ) -> _Comparison:
     """Check access, resolve both refs, and return the origin-tagged items."""
     project = await get_project_service(db).get(project_id, user)
@@ -251,6 +252,8 @@ async def _comparison(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "The ontology could not be parsed at one ref"
         ) from exc
 
+    if hierarchy_only:
+        return _Comparison(base_sha, head_sha, [], hierarchy=result.hierarchy)
     items = await StatementOriginService(db).tag(project_id, result, head_branch=head_branch)
     if revision is not None:
         items = await decisions.apply_states(items, project_id, base, head)
@@ -529,7 +532,7 @@ async def locate_compare_entity(
     entity: Annotated[CompareIRI, Query()],
     kind: Annotated[HierarchyKind, Query()] = "class",
 ) -> Response:
-    comparison = await _review_comparison(project_id, db, git, user, base, head)
+    comparison = await _comparison(project_id, db, git, user, base, head, hierarchy_only=True)
     if (kind, entity) not in comparison.hierarchy.nodes:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Unknown review tree entity")
 

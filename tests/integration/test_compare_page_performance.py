@@ -29,6 +29,7 @@ from tests.integration.conftest import needs_db
 pytestmark = [pytest.mark.integration, needs_db]
 
 PREDICATE = "http://www.w3.org/2000/01/rdf-schema#comment"
+ROOT = "http://example.test/Root"
 
 
 def _peak_rss_kib() -> int | None:
@@ -50,15 +51,32 @@ async def test_populated_compare_page_budget(
     monkeypatch.setattr(settings, "git_repos_base_path", str(tmp_path))
     subjects = [f"http://example.test/C{index:05}" for index in range(scale)]
     values = [f"Annotation {index}" for index in range(scale)]
+    # Give the default scale a real hierarchy while preserving the larger list-only fixture.
+    hierarchy = ""
+    if scale == 5_000:
+        hierarchy = (
+            "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n"
+            "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n"
+            f"<{ROOT}> a owl:Class .\n"
+            + "".join(f"<{iri}> a owl:Class ; rdfs:subClassOf <{ROOT}> .\n" for iri in subjects)
+        )
     git.initialize_repository(
-        project_id, b"", "ontology.ttl", "Bench", "bench@example.test", "Compare benchmark"
+        project_id,
+        hierarchy.encode(),
+        "ontology.ttl",
+        "Bench",
+        "bench@example.test",
+        "Compare benchmark",
     )
     git.create_branch(project_id, "draft", "main")
     git.commit_changes(
         project_id,
-        "".join(
-            f'<{iri}> <{PREDICATE}> "{value}" .\n'
-            for iri, value in zip(subjects, values, strict=True)
+        (
+            hierarchy
+            + "".join(
+                f'<{iri}> <{PREDICATE}> "{value}" .\n'
+                for iri, value in zip(subjects, values, strict=True)
+            )
         ).encode(),
         "ontology.ttl",
         "Propose annotations",
@@ -178,6 +196,9 @@ async def test_populated_compare_page_budget(
             if scale == 50_000:
                 assert times[0] < 3.0
 
+            if scale == 5_000:
+                await _check_review_route_budgets(client, url, scale, queries, hydrated)
+
             # Writes from a separate transaction must invalidate the same warm
             # overlay, including callers that bypass the HTTP write routes.
             filtered = {"base": "main", "head": "draft", "origin": "ai", "limit": "1"}
@@ -221,3 +242,37 @@ async def test_populated_compare_page_budget(
             await db.execute(delete(Project).where(Project.id == project_id))
             await db.commit()
         await engine.dispose()
+
+
+async def _check_review_route_budgets(
+    client: httpx.AsyncClient, url: str, scale: int, queries: list[str], hydrated: list[str]
+) -> None:
+    params = {"base": "main", "head": "draft", "subtree": ROOT}
+    compare_cache.clear()
+    for endpoint, extra, hydration_limit in (
+        ("tree", {}, 0),
+        ("next", {"decision": "accepted"}, 1),
+    ):
+        review_times = []
+        for _ in range(6):
+            queries.clear()
+            hydrated.clear()
+            start = perf_counter()
+            response = await client.get(f"{url}/{endpoint}", params={**params, **extra})
+            review_times.append(perf_counter() - start)
+            assert response.status_code == 200, response.text
+            assert len(queries) <= 10
+            assert len(hydrated) <= hydration_limit
+            body = response.json()
+            if endpoint == "tree":
+                (root,) = body["nodes"]
+                assert root["iri"] == ROOT
+                assert root["counts"]["matching"] == scale
+                assert root["counts"]["undecided"] == scale // 2
+            else:
+                assert body["change"]["decision"]["state"] == "current"
+                assert body["path"] == [ROOT, body["change"]["entity"]["iri"]]
+        warm_median = median(review_times[1:])
+        print(f"{endpoint} first={review_times[0]:.3f}s warm_median={warm_median:.3f}s", flush=True)
+        assert review_times[0] < 3.0
+        assert warm_median < 0.15
