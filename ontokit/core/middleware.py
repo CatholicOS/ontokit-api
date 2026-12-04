@@ -123,7 +123,6 @@ class _RequestBodyLimitMiddleware:
 
         await self.app(scope, replay, send)
 
-
     async def _stream(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Count the body as the application reads it; hold no copy in memory.
 
