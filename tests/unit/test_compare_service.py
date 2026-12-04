@@ -484,3 +484,15 @@ def test_changed_sharing_of_equivalent_blank_roots_is_not_omitted_from_compare()
     )
     with pytest.raises(ValueError, match="ambiguous blank-node sharing"):
         compare_graphs(base, head)
+
+
+def test_oversized_blank_value_fails_with_a_resource_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ontokit.services import compare_service
+
+    monkeypatch.setattr(compare_service, "_MAX_BLANK_RENDER_BYTES", 32, raising=False)
+    base = _graph(PREFIXES)
+    head = _graph(
+        PREFIXES + ':A :p [ :q "This is an ordinary but moderately sized annotation." ] .'
+    )
+    with pytest.raises(CompareTooLarge, match="blank-node rendering"):
+        compare_graphs(base, head)

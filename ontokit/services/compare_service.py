@@ -19,7 +19,7 @@ import hashlib
 import json
 import threading
 from collections import Counter, OrderedDict, defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Literal as TypingLiteral
 from typing import NamedTuple
@@ -106,6 +106,8 @@ CHANGE_TYPE_ORDER: dict[str, int] = {
 
 # RDF lists render iteratively, so list length does not count as nesting depth.
 _MAX_BLANK_DEPTH = 200
+_MAX_BLANK_RENDER_BYTES = 1024 * 1024
+_MAX_GRAPH_BLANK_RENDER_BYTES = 64 * 1024 * 1024
 # Prefix for axioms whose root blank node no named entity references.
 AXIOM_IRI_PREFIX = "urn:ontokit:axiom:"
 
@@ -253,6 +255,24 @@ class _Canonicalizer:
         self._graph = graph
         self._memo: dict[BNode, str] = {}
         self.visited: set[BNode] = set()
+        self._rendered_bytes = 0
+
+    def _render(self, parts: Iterable[str], separator: str, *, ordered: bool) -> str:
+        size = 2
+        pieces = []
+        for part in parts:
+            part_bytes = len(part.encode()) + (len(separator) if pieces else 0)
+            size += part_bytes
+            self._rendered_bytes += part_bytes
+            if (
+                size > _MAX_BLANK_RENDER_BYTES
+                or self._rendered_bytes > _MAX_GRAPH_BLANK_RENDER_BYTES
+            ):
+                raise CompareTooLarge("The comparison exceeds the blank-node rendering limit")
+            pieces.append(part)
+        if not ordered:
+            pieces.sort()
+        return separator.join(pieces)
 
     def blank(self, node: BNode, path: frozenset[BNode] = frozenset()) -> str:
         cached = self._memo.get(node)
@@ -266,16 +286,14 @@ class _Canonicalizer:
         inner = path | {node}
         members = self._list_members(node)
         if members is not None:
-            text = "(" + " ".join(self.term(member, inner) for member in members) + ")"
+            parts = (self.term(member, inner) for member in members)
+            text = "(" + self._render(parts, " ", ordered=True) + ")"
             if not path:
                 self._memo[node] = text
             return text
-        parts = sorted(
-            f"<{p}> {self.term(o, inner)}" for p, o in self._graph.predicate_objects(node)
-        )
-        text = "[" + " ; ".join(parts) + "]"
+        parts = (f"<{p}> {self.term(o, inner)}" for p, o in self._graph.predicate_objects(node))
+        text = "[" + self._render(parts, " ; ", ordered=False) + "]"
         if not path:
-            # Only memoize from the root so a cycle cut never leaks into another rendering.
             self._memo[node] = text
         return text
 
@@ -301,6 +319,8 @@ class _Canonicalizer:
     def term(self, node: Node, path: frozenset[BNode] = frozenset()) -> str:
         if isinstance(node, BNode):
             return self.blank(node, path)
+        if len(str(node)) > _MAX_BLANK_RENDER_BYTES:
+            raise CompareTooLarge("The comparison exceeds the blank-node rendering limit")
         if isinstance(node, RDFLiteral):
             if node.language:
                 node = RDFLiteral(str(node), lang=node.language.lower(), normalize=False)
