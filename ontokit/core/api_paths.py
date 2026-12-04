@@ -6,6 +6,7 @@ API_V1_PREFIX = "/api/v1"
 PROJECTS_PREFIX = "/projects"
 
 ANONYMOUS_SAVE_PATH = "/{project_id}/suggestions/anonymous/sessions/{session_id}/save"
+DRAFT_INTAKE_PATH = "/{project_id}/drafts"
 ANONYMOUS_BEACON_PATH = "/{project_id}/suggestions/anonymous/beacon"
 
 
@@ -18,3 +19,5 @@ def _compile_route_path(template: str) -> re.Pattern[str]:
 
 ANONYMOUS_SAVE_PATH_PATTERN = _compile_route_path(ANONYMOUS_SAVE_PATH)
 ANONYMOUS_BEACON_PATH_PATTERN = _compile_route_path(ANONYMOUS_BEACON_PATH)
+
+DRAFT_INTAKE_PATH_PATTERN = _compile_route_path(DRAFT_INTAKE_PATH)

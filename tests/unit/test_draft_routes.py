@@ -260,7 +260,9 @@ def test_draft_refuses_a_context_capable_format(
 ) -> None:
     client, _ = authed_client
     context_free = b'{"@id":"urn:contract","urn:label":"Contract"}'
-    response = _post(client, context_free, "draft.jsonld")
+    response = client.post(
+        URL, files={"file": ("draft.jsonld", context_free, "application/octet-stream")}
+    )
     assert response.status_code == 422
     assert [branch.name for branch in git.list_branches(PROJECT_ID)] == ["main"]
     record.assert_not_awaited()
@@ -280,4 +282,38 @@ def test_failed_draft_creation_keeps_preexisting_branch(
         response = _post(client, ENRICHED_XML, "enriched.owl")
     assert response.status_code == 503
     assert branch_name in {b.name for b in git.list_branches(PROJECT_ID)}
+    record.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("project", "rate")
+def test_draft_request_limit_applies_before_multipart_parsing(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,  # noqa: ARG001
+    record: AsyncMock,
+) -> None:
+    client, _ = authed_client
+    # The application size limit should take precedence over malformed multipart.
+    from ontokit.core.limits import MAX_TURTLE_PAYLOAD_BYTES
+
+    response = client.post(
+        URL,
+        headers={
+            "content-type": "multipart/form-data; boundary=test",
+            "content-length": str(MAX_TURTLE_PAYLOAD_BYTES + 100_000),
+        },
+        content=b"not multipart",
+    )
+    assert response.status_code == 413
+    record.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("project", "rate")
+def test_draft_requires_a_supported_file_part_media_type(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,  # noqa: ARG001
+    record: AsyncMock,
+) -> None:
+    client, _ = authed_client
+    response = client.post(URL, files={"file": ("draft.owl", ENRICHED_XML, "image/png")})
+    assert response.status_code == 415
     record.assert_not_awaited()

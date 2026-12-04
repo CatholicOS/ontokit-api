@@ -32,6 +32,7 @@ from ontokit.core.logging_filters import install_token_redaction
 from ontokit.core.middleware import (
     AccessLogMiddleware,
     AnonymousSuggestionBodyLimitMiddleware,
+    DraftIntakeBodyLimitMiddleware,
     RequestIDMiddleware,
     SecurityHeadersMiddleware,
 )
@@ -365,6 +366,7 @@ app.state.limiter = limiter
 
 # Bound anonymous full-document saves before FastAPI parses their JSON bodies.
 app.add_middleware(AnonymousSuggestionBodyLimitMiddleware)
+app.add_middleware(DraftIntakeBodyLimitMiddleware)
 
 # CORS (outermost — must run before anything else touches the response)
 app.add_middleware(

@@ -82,14 +82,16 @@ def get_git() -> GitRepositoryService:
     return get_git_service()
 
 
-def parse_review_graph(content: bytes, filename: str) -> Graph:
+def review_rdf_format(filename: str) -> str:
     ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     rdf_format = FORMAT_MAP.get(ext)
     if rdf_format is None or rdf_format not in {"xml", "turtle", "n3", "nt"}:
         raise ValueError(f"Unsupported file format: {ext or 'none'}")
-    graph = Graph()
-    graph.parse(data=content, format=rdf_format)
-    return graph
+    return rdf_format
+
+
+def parse_review_graph(content: bytes, filename: str) -> Graph:
+    return Graph().parse(data=content, format=review_rdf_format(filename))
 
 
 def _resolve(

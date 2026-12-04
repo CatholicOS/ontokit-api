@@ -14,7 +14,8 @@ from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile, status
 from rdflib import Graph
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ontokit.api.routes.compare import MAX_COMPARE_CHANGES, parse_review_graph
+from ontokit.api.routes.compare import MAX_COMPARE_CHANGES, parse_review_graph, review_rdf_format
+from ontokit.core.api_paths import DRAFT_INTAKE_PATH
 from ontokit.core.auth import RequiredUser
 from ontokit.core.database import get_db
 from ontokit.core.limits import MAX_TURTLE_PAYLOAD_BYTES
@@ -39,6 +40,20 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 MAX_DRAFT_FILE_SIZE = MAX_TURTLE_PAYLOAD_BYTES
+_DRAFT_FILE_TYPES = {
+    "application/octet-stream",
+    "application/n-triples",
+    "application/owl+xml",
+    "application/rdf+xml",
+    "application/turtle",
+    "application/x-turtle",
+    "application/xml",
+    "text/n3",
+    "text/plain",
+    "text/rdf+n3",
+    "text/turtle",
+    "text/xml",
+}
 _EDITOR_ROLES = ("owner", "admin", "editor")
 _SLUG_CHARS = re.compile(r"[^a-z0-9]+")
 _ModelName = Annotated[str | None, Form(max_length=255, pattern=r"^[^\x00]*$")]
@@ -110,7 +125,7 @@ async def _check_rate(project_id: UUID, user_id: str, role: str) -> None:
 
 
 @router.post(
-    "/{project_id}/drafts",
+    DRAFT_INTAKE_PATH,
     response_model=DraftIntakeResponse,
     status_code=status.HTTP_201_CREATED,
 )
@@ -146,6 +161,15 @@ async def create_draft(
             "Draft intake needs a project whose ontology is stored as Turtle",
         )
 
+    try:
+        review_rdf_format(file.filename or "")
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    media_type = (file.content_type or "application/octet-stream").partition(";")[0].strip().lower()
+    if media_type not in _DRAFT_FILE_TYPES:
+        raise HTTPException(
+            status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "Unsupported RDF file media type"
+        )
     upload = await file.read(MAX_DRAFT_FILE_SIZE + 1)
     if len(upload) > MAX_DRAFT_FILE_SIZE:
         raise HTTPException(

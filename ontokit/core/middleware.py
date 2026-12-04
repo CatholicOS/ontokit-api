@@ -13,14 +13,15 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from ontokit.core.api_paths import (
     ANONYMOUS_BEACON_PATH_PATTERN,
     ANONYMOUS_SAVE_PATH_PATTERN,
+    DRAFT_INTAKE_PATH_PATTERN,
 )
-from ontokit.core.limits import MAX_ANONYMOUS_REQUEST_BYTES
+from ontokit.core.limits import MAX_ANONYMOUS_REQUEST_BYTES, MAX_DRAFT_REQUEST_BYTES
 
 logger = logging.getLogger(__name__)
 
 
-class AnonymousSuggestionBodyLimitMiddleware:
-    """Reject oversized anonymous save bodies before request parsing.
+class _RequestBodyLimitMiddleware:
+    """Reject oversized request bodies before request parsing.
 
     ``Content-Length`` provides an early refusal for honest clients. The
     bounded pre-read is authoritative for chunked, missing, or spoofed lengths;
@@ -32,21 +33,18 @@ class AnonymousSuggestionBodyLimitMiddleware:
         self,
         app: ASGIApp,
         *,
-        max_body_bytes: int = MAX_ANONYMOUS_REQUEST_BYTES,
+        max_body_bytes: int,
     ) -> None:
         self.app = app
         self.max_body_bytes = max_body_bytes
 
     @staticmethod
     def _is_limited_request(scope: Scope) -> bool:
-        if scope["type"] != "http":
-            return False
-        method = scope.get("method", "")
-        path = scope.get("path", "")
-        return bool(
-            (method == "PUT" and ANONYMOUS_SAVE_PATH_PATTERN.fullmatch(path))
-            or (method == "POST" and ANONYMOUS_BEACON_PATH_PATTERN.fullmatch(path))
-        )
+        raise NotImplementedError
+
+    @staticmethod
+    def _allowed_content_type(_scope: Scope) -> bool:
+        return True
 
     @staticmethod
     def _declared_length(scope: Scope) -> int | None:
@@ -86,6 +84,9 @@ class AnonymousSuggestionBodyLimitMiddleware:
         if declared is not None and declared > self.max_body_bytes:
             await self._respond(scope, receive, send, 413, "Request body too large")
             return
+        if not self._allowed_content_type(scope):
+            await self._respond(scope, receive, send, 415, "Expected multipart/form-data")
+            return
 
         body = bytearray()
         total = 0
@@ -123,6 +124,42 @@ class AnonymousSuggestionBodyLimitMiddleware:
             return {"type": "http.request", "body": b"", "more_body": False}
 
         await self.app(scope, replay, send)
+
+
+class AnonymousSuggestionBodyLimitMiddleware(_RequestBodyLimitMiddleware):
+    def __init__(self, app: ASGIApp, *, max_body_bytes: int = MAX_ANONYMOUS_REQUEST_BYTES) -> None:
+        super().__init__(app, max_body_bytes=max_body_bytes)
+
+    @staticmethod
+    def _is_limited_request(scope: Scope) -> bool:
+        if scope["type"] != "http":
+            return False
+        method = scope.get("method", "")
+        path = scope.get("path", "")
+        return bool(
+            (method == "PUT" and ANONYMOUS_SAVE_PATH_PATTERN.fullmatch(path))
+            or (method == "POST" and ANONYMOUS_BEACON_PATH_PATTERN.fullmatch(path))
+        )
+
+
+class DraftIntakeBodyLimitMiddleware(_RequestBodyLimitMiddleware):
+    def __init__(self, app: ASGIApp, *, max_body_bytes: int = MAX_DRAFT_REQUEST_BYTES) -> None:
+        super().__init__(app, max_body_bytes=max_body_bytes)
+
+    @staticmethod
+    def _is_limited_request(scope: Scope) -> bool:
+        return (
+            scope["type"] == "http"
+            and scope["method"] == "POST"
+            and DRAFT_INTAKE_PATH_PATTERN.fullmatch(scope["path"]) is not None
+        )
+
+    @staticmethod
+    def _allowed_content_type(scope: Scope) -> bool:
+        from starlette.datastructures import Headers
+
+        content_type = Headers(scope=scope).get("content-type", "")
+        return content_type.partition(";")[0].strip().lower() == "multipart/form-data"
 
 
 class RequestIDMiddleware(BaseHTTPMiddleware):
