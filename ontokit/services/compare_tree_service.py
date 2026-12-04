@@ -75,7 +75,7 @@ class ReviewHierarchy:
         kind: HierarchyKind,
         filters: CompareFilters | None = None,
     ) -> None:
-        self.kind = kind
+        self.kind: HierarchyKind = kind
         self.index = hierarchy
         self.nodes = {
             iri: node for (node_kind, iri), node in hierarchy.nodes.items() if node_kind == kind
@@ -260,7 +260,7 @@ class ReviewTree:
         for iri, ai in matching_moves.items():
             if self.structure.in_scope(iri):
                 move_ids = set(self.structure.moves[iri].change_ids)
-                decisions = {
+                decisions: set[_DecisionBucket | None] = {
                     _decision_bucket(item)
                     for item in self._items[move_placements[iri]]
                     if item.change_id in move_ids
