@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from ontokit.models.pull_request import PRStatus
 
@@ -27,6 +27,7 @@ CompareChangeType = Literal[
     "axiom_added",
     "axiom_removed",
 ]
+CompareIRI = Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9+.-]*:[^\s\x00]*$")]
 CompareOrigin = Literal["human", "ai", "ai_edited"]
 
 
@@ -158,6 +159,8 @@ class CompareFilterSet(BaseModel):
     origin: list[CompareOrigin] = Field(default_factory=list, max_length=3)
     entity_type: list[str] = Field(default_factory=list, max_length=50)
     decision: list[DecisionFilter] = Field(default_factory=list, max_length=4)
+    entity: list[CompareIRI] = Field(default_factory=list, max_length=50)
+    subtree: CompareIRI | None = None
 
 
 class BulkDecisionRequest(_DecisionTarget):

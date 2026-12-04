@@ -7,7 +7,7 @@ import hashlib
 import json
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated, Any
 from uuid import UUID, uuid4
 
@@ -29,6 +29,7 @@ from ontokit.schemas.compare import (
     ApplyResponse,
     BulkDecisionRequest,
     CompareChangeType,
+    CompareIRI,
     CompareItem,
     CompareOrigin,
     ComparePullRequest,
@@ -52,6 +53,7 @@ from ontokit.services.compare_decision_service import (
 from ontokit.services.compare_service import (
     ApplyError,
     CompareFilters,
+    CompareHierarchy,
     CompareResult,
     CompareTooLarge,
     InvalidCompareCursor,
@@ -150,6 +152,7 @@ class _Comparison:
     filename: str = ""
     base_is_branch: bool = False
     page_summary: CompareSummaryData | None = None
+    hierarchy: CompareHierarchy = field(default_factory=CompareHierarchy)
 
 
 async def _comparison(
@@ -186,7 +189,13 @@ async def _comparison(
     if revision is not None:
         cached = compare_cache.get(page_key)
         if cached is not None and cached.ledger_revision == revision:
-            return _Comparison(base_sha, head_sha, cached.items, page_summary=cached.page_summary)
+            return _Comparison(
+                base_sha,
+                head_sha,
+                cached.items,
+                page_summary=cached.page_summary,
+                hierarchy=cached.hierarchy,
+            )
 
     try:
         async with _compute_slots:
@@ -210,15 +219,24 @@ async def _comparison(
         items = await decisions.apply_states(items, project_id, base, head)
         page_summary = summarize(items)
         compare_cache.put(
-            page_key, CompareResult(items, ledger_revision=revision, page_summary=page_summary)
+            page_key,
+            CompareResult(
+                items,
+                ledger_revision=revision,
+                page_summary=page_summary,
+                hierarchy=result.hierarchy,
+            ),
         )
-        return _Comparison(base_sha, head_sha, items, page_summary=page_summary)
+        return _Comparison(
+            base_sha, head_sha, items, page_summary=page_summary, hierarchy=result.hierarchy
+        )
     return _Comparison(
         base_sha,
         head_sha,
         items,
         filename,
         base_is_branch,
+        hierarchy=result.hierarchy,
     )
 
 
@@ -241,6 +259,8 @@ async def compare_refs(
     origin: Annotated[list[CompareOrigin] | None, Query(max_length=3)] = None,
     entity_type: Annotated[list[_FilterText] | None, Query(max_length=_MAX_FILTER_VALUES)] = None,
     decision: Annotated[list[DecisionFilter] | None, Query(max_length=4)] = None,
+    entity: Annotated[list[CompareIRI] | None, Query(max_length=_MAX_FILTER_VALUES)] = None,
+    subtree: Annotated[CompareIRI | None, Query()] = None,
     limit: int = Query(default=100, ge=1, le=MAX_COMPARE_PAGE),
     cursor: str | None = Query(default=None, max_length=512),
 ) -> Response:
@@ -271,6 +291,9 @@ async def compare_refs(
         origin=origin or (),
         entity_type=entity_type or (),
         decision=decision or (),
+        entity=entity or (),
+        subtree=subtree,
+        hierarchy=comparison.hierarchy,
     )
     try:
         page = page_items(

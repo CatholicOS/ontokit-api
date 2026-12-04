@@ -14,10 +14,14 @@ Status: built on `claude/compare-review-1204` (2026-12-04). This file is the aut
 | `language` | no | Repeatable. Matched case-insensitively against the literal's language tag. Items without a tag never match. At most 50 values. |
 | `origin` | no | Repeatable. `human`, `ai`, or `ai_edited`. |
 | `entity_type` | no | Repeatable. `class`, `object_property`, `datatype_property`, `annotation_property`, `property`, `individual`, or `axiom`. |
+| `entity` | no | Repeatable entity IRI, at most 50. |
+| `subtree` | no | One IRI. Includes distinct descendants in the class or property hierarchy. An unknown IRI matches nothing. |
 | `limit` | no | 1 to 500, default 100. This is the response cap. |
 | `cursor` | no | The `next_cursor` from the previous page. At most 512 characters. |
 
 Access follows project read access, the same check as `GET /revisions/diff`.
+
+Entity and subtree filters can be combined and are bound to the cursor. Subtrees place surviving entities under their head parents and removed entities under their base parents. A move's parent changes match under its old parents and its other changes follow the head hierarchy. The `undecided` filter includes unmarked changes and marks reset to `pending`. The explicit `pending` filter still selects reset marks.
 
 ## Response
 
@@ -151,9 +155,9 @@ The server parses the file, normalizes it through the deterministic Turtle seria
 | Code | When |
 |---|---|
 | 404 | Unknown project, no history, an unresolvable ref, or no ontology file at a ref. |
-| 409 | The cursor was issued for other commits: a ref moved. Restart from the first page. |
+| 409 | A ref moved or the entity/subtree scope changed. Restart from the first page. |
 | 413 | More than 250,000 changed statements. |
-| 422 | Bad parameters, a malformed cursor or one issued for other filters, or an ontology that does not parse. |
+| 422 | Bad parameters, a malformed cursor or one issued for different non-scope filters, or an ontology that does not parse. |
 
 ## Cost
 
