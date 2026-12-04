@@ -330,3 +330,20 @@ def test_draft_base_requires_a_branch_name(
     response = _post(client, ENRICHED_XML, "enriched.owl", base=sha)
     assert response.status_code == 422
     record.assert_not_awaited()
+
+
+@pytest.mark.parametrize("missing_pool", [True, False])
+@pytest.mark.usefixtures("project")
+def test_editor_draft_requires_available_rate_meter(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+    record: AsyncMock,
+    missing_pool: bool,
+) -> None:
+    meter = None if missing_pool else AsyncMock(incr=AsyncMock(side_effect=ConnectionError()))
+    client, _ = authed_client
+    with patch("ontokit.api.routes.drafts._get_redis", return_value=meter):
+        response = _post(client, ENRICHED_XML, "enriched.owl")
+    assert response.status_code == 503
+    assert [b.name for b in git.list_branches(PROJECT_ID)] == ["main"]
+    record.assert_not_awaited()

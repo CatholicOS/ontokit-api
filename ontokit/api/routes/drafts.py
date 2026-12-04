@@ -30,7 +30,7 @@ from ontokit.services.compare_service import (
     compare_cache,
     compare_graphs,
 )
-from ontokit.services.llm.rate_limiter import FAIL_OPEN_EVENT, check_rate_limit
+from ontokit.services.llm.rate_limiter import RATE_LIMITS, RateMeterUnavailable, check_rate_limit
 from ontokit.services.ontology import FORMAT_MAP
 from ontokit.services.project_service import get_project_service
 from ontokit.services.statement_origin_service import (
@@ -110,19 +110,20 @@ def _prepare(
 
 
 async def _check_rate(project_id: UUID, user_id: str, role: str) -> None:
-    """Charge one call against the role's daily LLM limit, failing open like generation."""
-    redis = _get_redis()
-    if redis is None:
-        logger.warning(
-            "ALERT %s: rate limiter failed open during draft_intake "
-            "(Redis pool absent, call allowed) — project=%s user=%s",
-            FAIL_OPEN_EVENT,
-            project_id,
-            user_id,
-            extra={"event": FAIL_OPEN_EVENT, "operation": "draft_intake"},
-        )
+    """Charge one call against the role's daily allowance before preparation."""
+    if RATE_LIMITS[role] is None:
         return
-    if not await check_rate_limit(redis, str(project_id), user_id, role):
+    redis = _get_redis()
+    try:
+        if redis is None:
+            raise RateMeterUnavailable("No Redis rate meter is configured")
+        allowed = await check_rate_limit(redis, str(project_id), user_id, role, fail_open=False)
+    except RateMeterUnavailable as exc:
+        logger.warning("Draft rate metering unavailable for project %s", project_id)
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Draft rate metering is unavailable; try again"
+        ) from exc
+    if not allowed:
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,
             f"Daily AI limit reached for your role ({role}). Try again tomorrow.",

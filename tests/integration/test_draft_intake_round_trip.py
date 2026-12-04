@@ -1,7 +1,7 @@
 """Draft intake to compare through the real HTTP application on PostgreSQL.
 
 PostgreSQL, Git, the branch lock, the ledger, and the origin resolver are real.
-Authentication is substituted; the rate limiter fails open without Redis.
+Authentication and the Redis metering client are substituted.
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 from collections.abc import AsyncIterator
 from pathlib import Path
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import httpx
@@ -70,6 +71,10 @@ async def project_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIt
         db.add(project)
         await db.commit()
 
+    meter = AsyncMock()
+    meter.incr.return_value = 1
+    meter.expire.return_value = True
+    monkeypatch.setattr(drafts, "_get_redis", lambda: meter)
     main.app.dependency_overrides[get_current_user] = lambda: USER
     main.app.dependency_overrides[get_current_user_optional] = lambda: USER
     main.app.dependency_overrides[drafts.get_git] = lambda: git
