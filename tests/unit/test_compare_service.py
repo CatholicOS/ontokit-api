@@ -413,3 +413,16 @@ class TestScale:
         assert page.total == 20_000
         assert len(page.items) == 500
         assert page_seconds < 1.0, f"page took {page_seconds:.3f}s"
+
+
+def test_punned_entity_uses_class_as_primary_declaration() -> None:
+    empty = _graph(PREFIXES)
+    punned = _graph(PREFIXES + ":A a owl:NamedIndividual, owl:Class, owl:ObjectProperty .")
+    for base, head, direction in ((empty, punned, "added"), (punned, empty, "removed")):
+        (lifecycle,) = [
+            item
+            for item in compare_graphs(base, head).items
+            if item.change_type == f"entity_{direction}"
+        ]
+        value = lifecycle.after or lifecycle.before
+        assert value is not None and value.value == str(OWL.Class)

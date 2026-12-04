@@ -500,8 +500,14 @@ def compare_graphs(base: Graph, head: Graph, *, max_changes: int | None = None) 
             else:
                 singles.append((direction, kind, statement))
 
-    # Declarations first so dependent items can point at the entity item.
-    singles.sort(key=lambda entry: entry[1] != "declaration")
+    # A punned entity's lifecycle item always uses its highest-ranked declaration.
+    singles.sort(
+        key=lambda entry: (
+            _ENTITY_TYPE_RANK.get(entry[2].obj.value, len(ENTITY_TYPES))
+            if entry[1] == "declaration"
+            else len(ENTITY_TYPES)
+        )
+    )
     for direction, kind, statement in singles:
         iri, value = statement.subject, statement.obj
         before = value if direction == "removed" else None
