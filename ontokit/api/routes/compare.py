@@ -506,7 +506,7 @@ async def apply_accepted_changes(
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "No changes are accepted")
     accepted_ids = {item.change_id for item in accepted}
     missing = sorted(
-        {i.depends_on for i in accepted if i.depends_on and i.depends_on not in accepted_ids}
+        {dependency for item in accepted for dependency in item.depends_on_ids} - accepted_ids
     )
     if missing:
         raise HTTPException(

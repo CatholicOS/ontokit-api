@@ -63,6 +63,10 @@ class CompareItem(BaseModel):
         default=None,
         description="change_id of the entity_added item this change needs, if any.",
     )
+    depends_on_ids: list[str] = Field(
+        default_factory=list,
+        description="IDs of new declaration changes this item depends on.",
+    )
     decision: CompareDecisionMark | None = None
 
 

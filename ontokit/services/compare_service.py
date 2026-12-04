@@ -184,6 +184,7 @@ class CompareItem:
     origin: str = "human"
     batch_id: str | None = None
     depends_on: str | None = None
+    depends_on_ids: tuple[str, ...] = ()
     decision: DecisionMark | None = None
 
 
@@ -316,7 +317,9 @@ class _Canonicalizer:
         return _Value("iri", str(node), None, None)
 
 
-def canonical_statements(graph: Graph) -> set[_Statement]:
+def canonical_statements(
+    graph: Graph, *, blank_roots: dict[_Statement, BNode] | None = None
+) -> set[_Statement]:
     """Return the graph's statements with blank nodes replaced by their content.
 
     Statements about a blank node fold into the named statement that refers to
@@ -338,6 +341,8 @@ def canonical_statements(graph: Graph) -> set[_Statement]:
         if value.kind == "blank" and statement in statements:
             raise ValueError("Cannot compare multiple indistinguishable blank nodes on one edge")
         statements.add(statement)
+        if blank_roots is not None and isinstance(o, BNode):
+            blank_roots[statement] = o
     for root in blank_subjects - referenced:
         text = canon.blank(root)
         axiom_iri = AXIOM_IRI_PREFIX + hashlib.sha256(text.encode()).hexdigest()[:24]
@@ -345,6 +350,8 @@ def canonical_statements(graph: Graph) -> set[_Statement]:
         if statement in statements:
             raise ValueError("Cannot compare multiple indistinguishable blank nodes at axiom roots")
         statements.add(statement)
+        if blank_roots is not None:
+            blank_roots[statement] = root
     if blank_subjects - canon.visited:
         raise ValueError("Cannot compare an unrooted cyclic blank-node component")
     return statements
@@ -453,8 +460,9 @@ def _public(value: _Value | None) -> ChangeValue | None:
 
 def compare_graphs(base: Graph, head: Graph, *, max_changes: int | None = None) -> CompareResult:
     """Compute every entity-level change from ``base`` to ``head``."""
+    head_blank_roots: dict[_Statement, BNode] = {}
     base_statements = canonical_statements(base)
-    head_statements = canonical_statements(head)
+    head_statements = canonical_statements(head, blank_roots=head_blank_roots)
     removed = base_statements - head_statements
     added = head_statements - base_statements
     if not removed and not added and len(base) != len(head):
@@ -557,10 +565,27 @@ def compare_graphs(base: Graph, head: Graph, *, max_changes: int | None = None) 
         for statement in new:
             emit(iri, f"{kind}_added", prop, language, None, statement.obj)
 
-    for item in items:
-        owner = entity_change_ids.get(item.entity.iri)
-        if owner is not None and item.change_id != owner and item.entity.iri in new_entities:
-            item.depends_on = owner
+    if new_entities:
+        for item in items:
+            references = {item.entity.iri}
+            proposed = item.after
+            if proposed is not None:
+                references.add(item.property)
+                if proposed.kind == "iri":
+                    references.add(proposed.value)
+                if proposed.kind == "blank":
+                    root = head_blank_roots[_statement(item, proposed)]
+                    for _, predicate, obj in _closure(head, root):
+                        references.add(str(predicate))
+                        if isinstance(obj, URIRef):
+                            references.add(str(obj))
+
+            dependencies = {entity_change_ids[iri] for iri in references & new_entities}
+            dependencies.discard(item.change_id)
+            item.depends_on_ids = tuple(sorted(dependencies))
+            owner = entity_change_ids.get(item.entity.iri)
+            if owner in dependencies:
+                item.depends_on = owner
 
     items.sort(
         key=lambda item: (

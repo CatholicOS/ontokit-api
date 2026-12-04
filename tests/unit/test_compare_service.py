@@ -458,3 +458,16 @@ def test_cache_evicts_by_retained_weight_before_entry_count() -> None:
     cache.put(("second",), result)
     assert cache.get(("first",)) is None
     assert cache.get(("second",)) is result
+
+
+def test_anonymous_restriction_depends_on_new_referenced_entity() -> None:
+    base = _graph(PREFIXES + ":A a owl:Class .")
+    head = _graph(
+        PREFIXES
+        + ":A a owl:Class ; rdfs:subClassOf [ owl:someValuesFrom :New ] ."
+        + " :New a owl:Class ."
+    )
+    items = compare_graphs(base, head).items
+    declaration = next(item for item in items if item.change_type == "entity_added")
+    restriction = next(item for item in items if item.change_type == "edge_added")
+    assert restriction.depends_on_ids == (declaration.change_id,)

@@ -735,3 +735,32 @@ def test_edits_reject_an_invalid_datatype_lexical_form(
     )
     assert response.status_code == 422
     assert list(store.scalars(select(CompareDecision))) == []
+
+
+@pytest.mark.usefixtures("project", "store")
+def test_edge_depends_on_new_property_and_target_declarations(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+    pull_requests: AsyncMock,
+) -> None:
+    git.commit_changes(
+        project_id=PROJECT_ID,
+        ontology_content=DRAFT + b":Lease a owl:Class . :related a owl:ObjectProperty . "
+        b":Contract :related :Lease .",
+        filename="ontology.ttl",
+        message="Add a new relationship and its declarations",
+        branch_name="draft",
+    )
+    client, _ = authed_client
+    listing = _listing(client)
+    edge = next(i for i in listing["items"] if i["property"].endswith("#related"))
+    dependencies = {
+        item["change_id"] for item in listing["items"] if item["change_type"] == "entity_added"
+    }
+    assert len(dependencies) == 2
+    _decide(client, listing, [{"change_id": edge["change_id"], "decision": "accepted"}])
+    response = client.post(APPLY, json=_target(listing))
+    assert response.status_code == 422
+    assert set(response.json()["detail"]["missing_entity_changes"]) == dependencies
+    assert set(edge["depends_on_ids"]) == dependencies
+    pull_requests.assert_not_awaited()
