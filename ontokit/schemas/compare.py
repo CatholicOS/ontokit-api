@@ -264,7 +264,7 @@ class StoredDecision(_DecisionStateFields):
     decision: DecisionValue
     edited_value: CompareValue | None = None
     comment: str | None = None
-    user_id: str
+    user_id: str | None = None
     updated_at: str | None = None
     base_sha: str
     head_sha: str

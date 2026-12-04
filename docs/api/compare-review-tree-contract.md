@@ -2,6 +2,23 @@
 
 All paths below are relative to `/api/v1/projects/{project_id}`, where `project_id` is a UUID. GET routes use project read access, including signed-out access to public projects. Preview, PUT, bulk, apply, and revise require an authenticated project owner, admin, or editor. Each lookup is scoped to the project in the URL. For change types and RDF matching rules, see [Entity-level compare](compare.md).
 
+## Reader privacy
+
+Owner decision, 2026-12-04: hide comments and user IDs from signed-out readers. They still see the changes and whether each was accepted or rejected.
+
+A caller sees reviewer and author identity only when signed in with a project role (viewer, editor, admin, or owner) or as a superadmin. Everyone else is a redacted reader: signed-out callers, auth-disabled anonymous identities, and signed-in callers with no membership in the project. A signed-in non-member is redacted because the project role model gives that caller no viewer standing; a public project only lets them read.
+
+For a redacted reader, these fields stay present and read null (or an empty list where noted). Nothing else changes: decisions, states, edited values, timestamps, counts, and filters behave as before.
+
+| Route | Redacted fields |
+| --- | --- |
+| `GET /compare` | `items[].decision.comment`, `items[].decision.user_id` |
+| `GET /compare/next` | `change.decision.comment`, `change.decision.user_id` |
+| `GET /compare/decisions` | `items[].comment`, `items[].user_id` |
+| `GET /analytics/changes` | `items[].events[].user_id`, `items[].events[].user_name`, `items[].authors` (empty list), `summary.authors` (empty list) |
+
+`GET /compare/tree`, `GET /compare/locate`, and `GET /analytics/changed-entities` carry no reviewer or author identity for any caller. `GET /analytics/changes?author=` returns 403 to a redacted reader, because a filtered feed would confirm who wrote what. `user_id` on `Mark` (and `user_id` on the other schemas listed above) is therefore `string | null` for every caller; clients must tolerate null. Caches hold the full rows; redaction runs on each response after the cache read, so one caller's body never reaches another audience.
+
 ## References, filters, and decision state
 
 All endpoints take `base` and `head`. Each is a 1–255 character ref without a NUL. The comparison resolves a project branch, `HEAD`, or a 7–40 character hexadecimal commit reference. Write and preview bodies also require `base_sha` and `head_sha`, the reviewed commit SHAs. The body validator takes 7–64 lowercase hex characters and the server checks them as prefixes of the resolved SHAs. Send the full SHAs from the read response.
@@ -143,7 +160,7 @@ Query `base`, `head`, filters, `kind=class|property` (default `class`), optional
 
 Query `base`, `head`, optional `limit` (1–500, default 100), and optional `cursor` (32 lowercase hex characters).
 
-200 body `{base, head, base_sha, head_sha, items, next_cursor}`. Each item contains the fields of `Mark` plus `change_id`, `base_sha`, `head_sha`, and `orphaned`. The stored row's `user_id` is a string, and its SHAs are the reviewed SHAs at the last write. `orphaned` is true when the change is absent and has no superseding link. The response SHAs are the current comparison, and `next_cursor` is the last ID on the page or null. The ledger is sorted by change ID.
+200 body `{base, head, base_sha, head_sha, items, next_cursor}`. Each item contains the fields of `Mark` plus `change_id`, `base_sha`, `head_sha`, and `orphaned`. The stored row's `user_id` is a string for members and null for redacted readers (see Reader privacy), and its SHAs are the reviewed SHAs at the last write. `orphaned` is true when the change is absent and has no superseding link. The response SHAs are the current comparison, and `next_cursor` is the last ID on the page or null. The ledger is sorted by change ID.
 
 ## POST /compare/decisions/preview
 
