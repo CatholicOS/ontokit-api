@@ -259,7 +259,7 @@ class _Canonicalizer:
 
     def _render(self, parts: Iterable[str], separator: str, *, ordered: bool) -> str:
         size = 2
-        pieces = []
+        pieces: list[str] = []
         for part in parts:
             part_bytes = len(part.encode()) + (len(separator) if pieces else 0)
             size += part_bytes
