@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from ontokit.models.pull_request import PRStatus
 
@@ -28,6 +28,9 @@ CompareChangeType = Literal[
     "axiom_removed",
 ]
 CompareOrigin = Literal["human", "ai", "ai_edited"]
+DecisionValue = Literal["accepted", "rejected", "pending"]
+DecisionFilter = Literal["accepted", "rejected", "pending", "undecided", "needs_renewal"]
+DecisionState = Literal["current", "stale", "superseded"]
 
 
 class CompareValue(BaseModel):
@@ -39,6 +42,14 @@ class CompareValue(BaseModel):
     value: str
     language: str | None = None
     datatype: str | None = None
+
+
+class SupersededDecision(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    change_id: str
+    decision: DecisionValue
+    edited_value: CompareValue | None = None
 
 
 class CompareEntity(BaseModel):
@@ -70,6 +81,7 @@ class CompareItem(BaseModel):
         description="IDs of new declaration changes this item depends on.",
     )
     decision: CompareDecisionMark | None = None
+    supersedes: SupersededDecision | None = None
 
 
 class ComparePullRequest(BaseModel):
@@ -88,6 +100,7 @@ class CompareSummary(BaseModel):
     entities_changed: int
     total_changes: int
     by_decision: dict[str, int] = Field(default_factory=dict)
+    needs_renewal: int = 0
     pull_request: ComparePullRequest | None = None
 
 
@@ -113,11 +126,18 @@ class DraftIntakeResponse(BaseModel):
     compare_url: str
 
 
-DecisionValue = Literal["accepted", "rejected", "pending"]
-DecisionFilter = Literal["accepted", "rejected", "pending", "undecided"]
+class _DecisionStateFields(BaseModel):
+    state: DecisionState = "current"
+    superseded_by: str | None = None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def stale(self) -> bool:
+        """Compatibility flag used by the original compare List view."""
+        return self.state != "current"
 
 
-class CompareDecisionMark(BaseModel):
+class CompareDecisionMark(_DecisionStateFields):
     model_config = ConfigDict(from_attributes=True)
 
     decision: DecisionValue
@@ -125,9 +145,6 @@ class CompareDecisionMark(BaseModel):
     comment: str | None = None
     user_id: str | None = None
     updated_at: str | None = None
-    stale: bool = Field(
-        default=False, description="The mark was made against a different base or head commit."
-    )
 
 
 class DecisionEntry(BaseModel):
@@ -157,7 +174,7 @@ class CompareFilterSet(BaseModel):
     language: list[str] = Field(default_factory=list, max_length=50)
     origin: list[CompareOrigin] = Field(default_factory=list, max_length=3)
     entity_type: list[str] = Field(default_factory=list, max_length=50)
-    decision: list[DecisionFilter] = Field(default_factory=list, max_length=4)
+    decision: list[DecisionFilter] = Field(default_factory=list, max_length=5)
 
 
 class BulkDecisionRequest(_DecisionTarget):
@@ -170,7 +187,7 @@ class DecisionSetResponse(BaseModel):
     updated: int
 
 
-class StoredDecision(BaseModel):
+class StoredDecision(_DecisionStateFields):
     change_id: str
     decision: DecisionValue
     edited_value: CompareValue | None = None
@@ -179,7 +196,6 @@ class StoredDecision(BaseModel):
     updated_at: str | None = None
     base_sha: str
     head_sha: str
-    stale: bool
     orphaned: bool = Field(description="The change no longer exists between base and head.")
 
 
@@ -204,6 +220,13 @@ class ApplyRequest(BaseModel):
     description: str | None = Field(default=None, max_length=20_000)
 
 
+class ApplyLeftOut(BaseModel):
+    undecided: int = 0
+    stale: int = 0
+    superseded: int = 0
+    dependency_left_out: int = 0
+
+
 class ApplyResponse(BaseModel):
     branch: str
     commit_sha: str
@@ -211,3 +234,4 @@ class ApplyResponse(BaseModel):
     pull_request_number: int
     pull_request_id: str
     already_existed: bool = Field(description="The pull request was reused or refreshed.")
+    left_out: ApplyLeftOut

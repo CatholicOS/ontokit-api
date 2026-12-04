@@ -11,8 +11,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
 import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from fastapi.testclient import TestClient
-from sqlalchemy import Select, create_engine, select
+from sqlalchemy import Select, create_engine, inspect, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
@@ -172,7 +174,7 @@ class TestDecisionRoutes:
         again = _listing(client)
         assert again["summary"]["by_decision"] == {"accepted": 2, "undecided": 2}
         fr = _item(again, "fr")["decision"]
-        assert fr["decision"] == "accepted" and fr["stale"] is False
+        assert fr["decision"] == "accepted" and fr["state"] == "current" and fr["stale"] is False
         assert fr["edited_value"] == {
             "kind": "literal",
             "value": "Contrat juridique",
@@ -248,10 +250,10 @@ class TestDecisionRoutes:
         assert stale.json()["detail"]["head_sha"] != listing["head_sha"]
 
         stored = client.get(DECISIONS, params={"base": "main", "head": "draft"}).json()
-        flags = {i["change_id"]: (i["stale"], i["orphaned"]) for i in stored["items"]}
-        assert flags == {spanish: (True, False), seealso["change_id"]: (True, True)}
+        flags = {i["change_id"]: (i["state"], i["orphaned"]) for i in stored["items"]}
+        assert flags == {spanish: ("current", False), seealso["change_id"]: ("stale", True)}
         carried = _item(_listing(client), "es")["decision"]
-        assert carried["decision"] == "accepted" and carried["stale"] is True
+        assert carried["decision"] == "accepted" and carried["state"] == "current"
 
     def test_unknown_change_and_bad_edits_store_nothing(
         self,
@@ -315,13 +317,45 @@ def test_migration_matches_the_model_and_downgrades() -> None:
     (create,) = fake_op.create_table.call_args_list
     assert create.args[0] == "compare_decisions"
     columns = {c.name for c in create.args[1:] if hasattr(c, "nullable")}
-    assert columns == set(CompareDecision.__table__.columns.keys())
+    assert columns | {"dependency_fingerprint", "superseded_by"} == set(
+        CompareDecision.__table__.columns.keys()
+    )
     constraints = {c.name for c in create.args[1:] if not hasattr(c, "nullable")}
     assert constraints == {"uq_compare_decisions_change", "ck_compare_decisions_decision"}
 
     module.op = fake_op = MagicMock()
     module.downgrade()
     fake_op.drop_table.assert_called_once_with("compare_decisions")
+
+
+def test_state_migration_matches_the_model_and_downgrades() -> None:
+    (path,) = MIGRATION.parent.glob("*_add_compare_decision_state.py")
+    spec = importlib.util.spec_from_file_location("compare_decision_state_migration", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.down_revision == "b3d5f7a9c1e3"
+
+    engine = create_engine("sqlite://")
+    with (
+        engine.begin() as connection,
+        Operations.context(MigrationContext.configure(connection)),
+    ):
+        original = _load_migration()
+        # The original migration sets a PostgreSQL-only lock timeout.
+        with patch.object(original.op, "execute"):
+            original.upgrade()
+        before = {c["name"] for c in inspect(connection).get_columns("compare_decisions")}
+        module.upgrade()
+        migrated = {c["name"]: c for c in inspect(connection).get_columns("compare_decisions")}
+        model = CompareDecision.__table__.columns
+        assert set(migrated) == set(model.keys())
+        for name in set(migrated) - before:
+            assert migrated[name]["nullable"] == model[name].nullable
+            assert str(migrated[name]["type"]) == str(model[name].type)
+        module.downgrade()
+        assert {c["name"] for c in inspect(connection).get_columns("compare_decisions")} == before
+    engine.dispose()
 
 
 APPLY = f"{COMPARE}/apply"
@@ -485,7 +519,7 @@ def test_dependent_change_needs_its_entity(
 
 @pytest.mark.parametrize("moved_branch", ["main", "draft"])
 @pytest.mark.usefixtures("project", "store")
-def test_apply_requires_reconfirming_marks_after_either_ref_moves(
+def test_apply_carries_unchanged_marks_after_either_ref_moves(
     authed_client: tuple[TestClient, AsyncMock],
     git: BareGitRepositoryService,
     pull_requests: AsyncMock,
@@ -505,14 +539,15 @@ def test_apply_requires_reconfirming_marks_after_either_ref_moves(
         branch_name=moved_branch,
     )
     current = _listing(client)
-    assert client.post(APPLY, json=_target(current)).status_code == 409
+    assert client.post(APPLY, json=_target(first)).status_code == 409
     pull_requests.assert_not_awaited()
-    assert _item(current, "es")["decision"]["stale"] is True
+    assert _item(current, "es")["decision"]["state"] == "current"
     stored = client.get(DECISIONS, params={"base": "main", "head": "draft"}).json()["items"]
-    assert stored[0]["stale"] is True
+    assert stored[0]["state"] == "current"
 
-    _decide(client, current, [{"change_id": change_id, "decision": "accepted"}])
-    assert client.post(APPLY, json=_target(current)).status_code == 201
+    response = client.post(APPLY, json=_target(current))
+    assert response.status_code == 201, response.text
+    assert response.json()["applied"] == 1
 
 
 @pytest.mark.usefixtures("project", "git", "store")

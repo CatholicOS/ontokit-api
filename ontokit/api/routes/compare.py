@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Annotated, Any
 from uuid import UUID, uuid4
@@ -25,6 +26,7 @@ from ontokit.git.bare_repository import BranchHeadMismatchError
 from ontokit.models.compare_decision import CompareDecision
 from ontokit.models.pull_request import PRStatus, PullRequest
 from ontokit.schemas.compare import (
+    ApplyLeftOut,
     ApplyRequest,
     ApplyResponse,
     BulkDecisionRequest,
@@ -47,6 +49,7 @@ from ontokit.services.commit_identity import resolve_commit_author
 from ontokit.services.compare_decision_service import (
     CompareDecisionService,
     DecisionError,
+    DecisionIndex,
     DecisionInput,
 )
 from ontokit.services.compare_service import (
@@ -240,7 +243,7 @@ async def compare_refs(
     language: Annotated[list[_FilterText] | None, Query(max_length=_MAX_FILTER_VALUES)] = None,
     origin: Annotated[list[CompareOrigin] | None, Query(max_length=3)] = None,
     entity_type: Annotated[list[_FilterText] | None, Query(max_length=_MAX_FILTER_VALUES)] = None,
-    decision: Annotated[list[DecisionFilter] | None, Query(max_length=4)] = None,
+    decision: Annotated[list[DecisionFilter] | None, Query(max_length=5)] = None,
     limit: int = Query(default=100, ge=1, le=MAX_COMPARE_PAGE),
     cursor: str | None = Query(default=None, max_length=512),
 ) -> Response:
@@ -294,7 +297,7 @@ async def compare_refs(
             head,
             change_ids=[item.change_id for item in page.items if item.decision],
         )
-        page.items = decisions.apply(page.items, marks, comparison.base_sha, comparison.head_sha)
+        page.items = decisions.hydrate(page.items, marks)
     pull_request = await _find_apply_request(db, project_id, base, head)
     summary = CompareSummary.model_validate(page.summary)
     if pull_request is not None:
@@ -470,7 +473,7 @@ async def list_decisions(
         project_id, base, head, cursor=cursor, limit=limit + 1
     )
     marks = rows[:limit]
-    orphaned = set(CompareDecisionService.orphaned(comparison.items, marks))
+    index = DecisionIndex(comparison.items)
     return DecisionListResponse(
         base=base,
         head=head,
@@ -486,8 +489,9 @@ async def list_decisions(
                 updated_at=mark.updated_at.isoformat() if mark.updated_at else None,
                 base_sha=mark.base_sha,
                 head_sha=mark.head_sha,
-                stale=(mark.base_sha, mark.head_sha) != (comparison.base_sha, comparison.head_sha),
-                orphaned=mark.change_id in orphaned,
+                state=index.state(mark.change_id, mark.dependency_fingerprint, mark.superseded_by),
+                superseded_by=mark.superseded_by,
+                orphaned=mark.change_id not in index.items and mark.superseded_by is None,
             )
             for mark in marks
         ],
@@ -543,7 +547,7 @@ def _decision_snapshot(comparison: _Comparison, marks: list[CompareDecision]) ->
     digest = hashlib.sha256()
     digest.update(f"{comparison.base_sha}:{comparison.head_sha}\n".encode())
     for mark in sorted(marks, key=lambda row: row.change_id):
-        if mark.change_id in present:
+        if mark.change_id in present or mark.decision == "accepted":
             value = (
                 mark.change_id,
                 mark.base_sha,
@@ -551,13 +555,17 @@ def _decision_snapshot(comparison: _Comparison, marks: list[CompareDecision]) ->
                 mark.decision,
                 mark.edited_value,
                 mark.comment,
+                mark.dependency_fingerprint,
+                mark.superseded_by,
             )
             digest.update(json.dumps(value, sort_keys=True).encode())
             digest.update(b"\n")
     return digest.hexdigest()
 
 
-def _apply_response(pr: PullRequest, *, already_existed: bool) -> ApplyResponse:
+def _apply_response(
+    pr: PullRequest, left_out: ApplyLeftOut, *, already_existed: bool
+) -> ApplyResponse:
     assert pr.compare_commit_sha is not None and pr.compare_applied is not None
     return ApplyResponse(
         branch=pr.source_branch,
@@ -566,7 +574,60 @@ def _apply_response(pr: PullRequest, *, already_existed: bool) -> ApplyResponse:
         pull_request_number=pr.pr_number,
         pull_request_id=str(pr.id),
         already_existed=already_existed,
+        left_out=left_out,
     )
+
+
+def _eligible_acceptances(
+    items: list[CompareItemData], marks: list[CompareDecision]
+) -> tuple[list[CompareItemData], ApplyLeftOut]:
+    accepted = {
+        item.change_id: item
+        for item in items
+        if item.decision
+        and item.decision.decision == "accepted"
+        and item.decision.state == "current"
+    }
+    by_id = {item.change_id: item for item in items}
+    left_out = ApplyLeftOut(
+        undecided=sum(
+            item.decision is None or item.decision.decision == "pending" for item in items
+        )
+    )
+    for mark in marks:
+        if mark.decision != "accepted":
+            continue
+        if mark.superseded_by is not None:
+            left_out.superseded += 1
+        elif (item := by_id.get(mark.change_id)) is None or (
+            item.decision is not None and item.decision.state == "stale"
+        ):
+            left_out.stale += 1
+
+    # If a declaration is ineligible, drop everything requiring it, including
+    # a declaration that itself requires a missing declaration.
+    dependents: dict[str, list[str]] = defaultdict(list)
+    for item in accepted.values():
+        for dependency in item.depends_on_ids:
+            dependents[dependency].append(item.change_id)
+    missing = sorted(dependents.keys() - accepted.keys())
+    queue = deque(missing)
+    while queue:
+        for change_id in dependents[queue.popleft()]:
+            if accepted.pop(change_id, None) is not None:
+                left_out.dependency_left_out += 1
+                queue.append(change_id)
+    if not accepted:
+        if missing:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                {
+                    "message": "Accept the new entities these changes need, or reject the changes.",
+                    "missing_entity_changes": missing,
+                },
+            )
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "No changes are accepted")
+    return list(accepted.values()), left_out
 
 
 @router.post(
@@ -599,26 +660,7 @@ async def apply_accepted_changes(
     items = CompareDecisionService.apply(
         comparison.items, marks, comparison.base_sha, comparison.head_sha
     )
-    accepted = [i for i in items if i.decision and i.decision.decision == "accepted"]
-    if any(item.decision and item.decision.stale for item in accepted):
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            "The compared refs moved since some changes were accepted. Review those changes again.",
-        )
-    if not accepted:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "No changes are accepted")
-    accepted_ids = {item.change_id for item in accepted}
-    missing = sorted(
-        {dependency for item in accepted for dependency in item.depends_on_ids} - accepted_ids
-    )
-    if missing:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_CONTENT,
-            {
-                "message": "Accept the new entities these changes need, or reject the changes.",
-                "missing_entity_changes": missing,
-            },
-        )
+    accepted, left_out = _eligible_acceptances(items, marks)
 
     snapshot = _decision_snapshot(comparison, marks)
     new_branch = f"review/{_slug(request.head)}-{uuid4().hex[:8]}"
@@ -642,7 +684,7 @@ async def apply_accepted_changes(
             if _decision_snapshot(comparison, current_marks) != snapshot:
                 raise HTTPException(status.HTTP_409_CONFLICT, "The decisions changed during apply")
             if existing is not None and existing.compare_snapshot == snapshot:
-                result = _apply_response(existing, already_existed=True)
+                result = _apply_response(existing, left_out, already_existed=True)
                 await db.commit()
                 response.status_code = status.HTTP_200_OK
                 return result
@@ -713,7 +755,9 @@ async def apply_accepted_changes(
                 pull_request.compare_snapshot = snapshot
                 pull_request.compare_commit_sha = commit_sha
                 pull_request.compare_applied = count
-                result = _apply_response(pull_request, already_existed=open_request is not None)
+                result = _apply_response(
+                    pull_request, left_out, already_existed=open_request is not None
+                )
                 await db.commit()
             except Exception as exc:
                 try:
