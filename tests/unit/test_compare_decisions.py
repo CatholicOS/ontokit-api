@@ -166,7 +166,7 @@ class TestDecisionRoutes:
             },
         )
         assert response.status_code == 200, response.text
-        assert response.json() == {"updated": 2}
+        assert response.json() == {"updated": 2, "closure_applied": 0}
 
         compare_cache.clear()
         again = _listing(client)
@@ -211,12 +211,15 @@ class TestDecisionRoutes:
             "comment": "Spanish needs a native reviewer",
         }
         response = client.post(f"{DECISIONS}/bulk", json=body)
-        assert response.json() == {"updated": 2}
+        assert response.json() == {"updated": 2, "closure_applied": 0}
         rejected = _listing(client, decision="rejected")
         assert {i["after"]["value"] for i in rejected["items"]} == {"Contrato", "Parte"}
 
         nothing = {**body, "filters": {"change_type": ["entity_removed"]}}
-        assert client.post(f"{DECISIONS}/bulk", json=nothing).json() == {"updated": 0}
+        assert client.post(f"{DECISIONS}/bulk", json=nothing).json() == {
+            "updated": 0,
+            "closure_applied": 0,
+        }
 
     def test_moved_head_refuses_new_marks_and_flags_old_ones(
         self,
@@ -454,11 +457,11 @@ class TestApplyRoute:
         assert [b.name for b in git.list_branches(PROJECT_ID)] == ["draft", "main"]
 
 
-NEW_ENTITY_DRAFT = ORIGINAL + b':Lease a owl:Class ; rdfs:label "Lease"@en .\n'
+NEW_ENTITY_DRAFT = ORIGINAL + b':Lease a owl:Class ; rdfs:label "Contrato"@es .\n'
 
 
 @pytest.mark.usefixtures("project", "store")
-def test_dependent_change_needs_its_entity(
+def test_preview_and_bulk_accept_pull_in_the_new_entity(
     authed_client: tuple[TestClient, AsyncMock],
     git: BareGitRepositoryService,
     pull_requests: AsyncMock,
@@ -475,12 +478,19 @@ def test_dependent_change_needs_its_entity(
     listing = client.get(COMPARE, params={"base": "main", "head": "lease"}).json()
     label = next(i for i in listing["items"] if i["change_type"] == "label_added")
     target = {**_target(listing), "head": "lease"}
-    body = {**target, "decisions": [{"change_id": label["change_id"], "decision": "accepted"}]}
-    assert client.put(DECISIONS, json=body).status_code == 200
+    body = {**target, "decision": "accepted", "filters": {"language": ["es"]}}
+    preview = client.post(f"{DECISIONS}/preview", json=body)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["will_change"] == 2
+    assert preview.json()["will_overwrite"] == 0
+    assert [item["change_id"] for item in preview.json()["closure"]] == [label["depends_on"]]
+    assert client.get(DECISIONS, params={"base": "main", "head": "lease"}).json()["items"] == []
+    bulk = client.post(f"{DECISIONS}/bulk", json=body)
+    assert bulk.json() == {"updated": 2, "closure_applied": 1}
     response = client.post(APPLY, json=target)
-    assert response.status_code == 422
-    assert response.json()["detail"]["missing_entity_changes"] == [label["depends_on"]]
-    pull_requests.assert_not_awaited()
+    assert response.status_code == 201, response.text
+    assert response.json()["applied"] == 2
+    pull_requests.assert_awaited_once()
 
 
 @pytest.mark.parametrize("moved_branch", ["main", "draft"])
@@ -773,7 +783,186 @@ def test_edge_depends_on_new_property_and_target_declarations(
     assert len(dependencies) == 2
     _decide(client, listing, [{"change_id": edge["change_id"], "decision": "accepted"}])
     response = client.post(APPLY, json=_target(listing))
-    assert response.status_code == 422
-    assert set(response.json()["detail"]["missing_entity_changes"]) == dependencies
+    assert response.status_code == 201, response.text
+    assert response.json()["applied"] == 3
     assert set(edge["depends_on_ids"]) == dependencies
-    pull_requests.assert_not_awaited()
+    pull_requests.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("project", "git", "store")
+def test_bulk_keeps_existing_marks_and_guards_confirmed_overwrites(
+    authed_client: tuple[TestClient, AsyncMock],
+) -> None:
+    client, _ = authed_client
+    listing = _listing(client)
+    spanish, french = _item(listing, "es"), _item(listing, "fr")
+    _decide(
+        client,
+        listing,
+        [
+            {"change_id": spanish["change_id"], "decision": "rejected"},
+            {"change_id": french["change_id"], "decision": "accepted", "edited_value": "Titre"},
+        ],
+    )
+    body = {**_target(listing), "decision": "accepted", "filters": {}}
+    assert client.post(f"{DECISIONS}/preview", json=body).json()["will_change"] == 2
+    assert client.post(f"{DECISIONS}/bulk", json=body).json()["updated"] == 2
+    listing = _listing(client)
+    assert _item(listing, "es")["decision"]["decision"] == "rejected"
+    assert _item(listing, "fr")["decision"]["edited_value"]["value"] == "Titre"
+    body.update(filters={"decision": ["accepted", "rejected"]}, overwrite=True)
+    assert (
+        client.post(f"{DECISIONS}/preview", json={**body, "decision": "rejected"}).json()[
+            "will_overwrite"
+        ]
+        == 4
+    )
+    stale = client.post(f"{DECISIONS}/bulk", json={**body, "expected_count": 3})
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["detail"] == {"code": "count_mismatch", "will_overwrite": 4}
+    assert _listing(client)["items"] == listing["items"]
+    cleared = client.post(
+        f"{DECISIONS}/bulk", json={**body, "decision": "pending", "expected_count": 4}
+    )
+    assert cleared.json() == {"updated": 4, "closure_applied": 0}
+    assert _listing(client, decision="undecided")["total"] == 4
+
+
+@pytest.mark.usefixtures("project", "store")
+def test_bulk_reject_reports_overridden_edit_and_all_dependents(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+    pull_requests: AsyncMock,
+) -> None:
+    git.commit_changes(
+        project_id=PROJECT_ID,
+        ontology_content=DRAFT + b':Lease a owl:Class ; rdfs:label "Lease"@en, "Location"@fr ; '
+        b"rdfs:subClassOf :Contract . :Party rdfs:seeAlso :Lease .",
+        filename="ontology.ttl",
+        message="New class with four dependents",
+        branch_name="draft",
+    )
+    client, _ = authed_client
+    listing = _listing(client)
+    declaration = next(i for i in listing["items"] if i["change_type"] == "entity_added")
+    label = next(i for i in listing["items"] if i["language"] == "fr" and i["depends_on"])
+    _decide(
+        client,
+        listing,
+        [
+            {"change_id": label["change_id"], "decision": "accepted", "edited_value": "Bail"},
+            {"change_id": _item(listing, "es")["change_id"], "decision": "accepted"},
+        ],
+    )
+    _decide(client, listing, [{"change_id": declaration["change_id"], "decision": "pending"}])
+    body = {
+        **_target(listing),
+        "decision": "rejected",
+        "filters": {"entity": [declaration["entity"]["iri"]], "change_type": ["entity_added"]},
+    }
+    preview = client.post(f"{DECISIONS}/preview", json=body).json()
+    assert preview["will_change"] == 5
+    assert preview["will_overwrite"] == 1
+    assert len(preview["closure"]) == 4
+    assert preview["overrides_acceptances"] == [
+        {
+            "change_id": label["change_id"],
+            "iri": label["entity"]["iri"],
+            "current_decision": "accepted",
+        }
+    ]
+    assert client.post(f"{DECISIONS}/bulk", json=body).json() == {
+        "updated": 5,
+        "closure_applied": 4,
+    }
+    assert _listing(client, decision="rejected")["total"] == 5
+    applied = client.post(APPLY, json=_target(listing))
+    assert applied.status_code == 201, applied.text
+    assert applied.json()["applied"] == 1
+    pull_requests.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("project", "store")
+def test_single_reject_and_dependency_reversal_are_atomic(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+) -> None:
+    git.commit_changes(
+        project_id=PROJECT_ID,
+        ontology_content=NEW_ENTITY_DRAFT,
+        filename="ontology.ttl",
+        message="New class",
+        branch_name="draft",
+    )
+    client, _ = authed_client
+    listing = _listing(client)
+    label = next(item for item in listing["items"] if item["language"] == "es")
+    declaration = label["depends_on"]
+    target = _target(listing)
+    reject = client.put(
+        DECISIONS,
+        json={
+            **target,
+            "decisions": [{"change_id": declaration, "decision": "rejected"}],
+        },
+    )
+    assert reject.json() == {"updated": 2, "closure_applied": 1}
+    preview = client.post(
+        f"{DECISIONS}/preview",
+        json={
+            **target,
+            "change_ids": [label["change_id"]],
+            "decision": "accepted",
+        },
+    ).json()
+    assert [row["change_id"] for row in preview["reverses_rejections"]] == [declaration]
+    body = {
+        **target,
+        "decisions": [{"change_id": label["change_id"], "decision": "accepted"}],
+    }
+    blocked = client.put(DECISIONS, json=body)
+    assert blocked.status_code == 409, blocked.text
+    assert blocked.json()["detail"]["code"] == "closure_rejected"
+    assert _listing(client, decision="rejected")["total"] == 2
+    assert client.put(DECISIONS, json={**body, "reverse_rejections": True}).json() == {
+        "updated": 2,
+        "closure_applied": 1,
+    }
+    assert _listing(client, decision="accepted")["total"] == 2
+
+
+@pytest.mark.usefixtures("project", "store")
+def test_preview_and_bulk_cover_640_scoped_changes_and_count_shared_entities(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+) -> None:
+    common = ORIGINAL + b"".join(
+        f":C{i} a owl:Class ; rdfs:subClassOf :Contract .\n".encode() for i in range(640)
+    )
+    common += b":C0 rdfs:subClassOf :Party ."
+    added = b"".join(f':C{i} rdfs:label "Clase {i}"@es .\n'.encode() for i in range(640))
+    for branch, content in (("main", common), ("draft", common + added)):
+        git.commit_changes(
+            project_id=PROJECT_ID,
+            ontology_content=content,
+            filename="ontology.ttl",
+            message="Scoped labels",
+            branch_name=branch,
+        )
+    client, _ = authed_client
+    listing = _listing(client, limit="40")
+    assert len(listing["items"]) == 40
+    body = {
+        **_target(listing),
+        "decision": "accepted",
+        "filters": {"subtree": "http://example.org/onto#Contract", "language": ["es"]},
+    }
+    preview = client.post(f"{DECISIONS}/preview", json=body)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["will_change"] == 640
+    assert preview.json()["multi_parent_entities"] == 1
+    assert client.post(f"{DECISIONS}/bulk", json=body).json() == {
+        "updated": 640,
+        "closure_applied": 0,
+    }
+    assert _listing(client, decision="accepted")["total"] == 640

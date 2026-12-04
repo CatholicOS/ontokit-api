@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from ontokit.models.pull_request import PRStatus
 
@@ -131,8 +131,11 @@ class CompareDecisionMark(BaseModel):
     )
 
 
+_ChangeId = Annotated[str, StringConstraints(min_length=1, max_length=32, pattern=r"^[0-9a-f]+$")]
+
+
 class DecisionEntry(BaseModel):
-    change_id: str = Field(min_length=1, max_length=32, pattern=r"^[0-9a-f]+$")
+    change_id: _ChangeId
     decision: DecisionValue
     edited_value: str | None = Field(
         default=None,
@@ -151,6 +154,7 @@ class _DecisionTarget(BaseModel):
 
 class DecisionSetRequest(_DecisionTarget):
     decisions: list[DecisionEntry] = Field(min_length=1, max_length=500)
+    reverse_rejections: bool = False
 
 
 class CompareFilterSet(BaseModel):
@@ -167,10 +171,48 @@ class BulkDecisionRequest(_DecisionTarget):
     filters: CompareFilterSet
     decision: DecisionValue
     comment: str | None = Field(default=None, max_length=4_000)
+    overwrite: bool = False
+    expected_count: int | None = Field(default=None, ge=0)
+    reverse_rejections: bool = False
+
+
+class DecisionPreviewRequest(_DecisionTarget):
+    decision: DecisionValue
+    change_ids: list[_ChangeId] | None = Field(default=None, min_length=1, max_length=500)
+    filters: CompareFilterSet | None = None
+    overwrite: bool = False
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> DecisionPreviewRequest:
+        if (self.change_ids is None) == (self.filters is None):
+            raise ValueError("Supply either change_ids or filters")
+        if self.decision == "pending" and (self.filters is None or not self.overwrite):
+            raise ValueError("Previewing a reset requires filters and overwrite")
+        return self
+
+
+class DecisionPreviewMark(BaseModel):
+    change_id: str
+    iri: str
+    current_decision: DecisionValue | None
+
+
+class DecisionClosureMark(DecisionPreviewMark):
+    label: str
+
+
+class DecisionPreviewResponse(BaseModel):
+    will_change: int
+    will_overwrite: int
+    closure: list[DecisionClosureMark]
+    reverses_rejections: list[DecisionClosureMark]
+    overrides_acceptances: list[DecisionPreviewMark]
+    multi_parent_entities: int
 
 
 class DecisionSetResponse(BaseModel):
     updated: int
+    closure_applied: int
 
 
 class StoredDecision(BaseModel):

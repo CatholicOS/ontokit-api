@@ -8,7 +8,7 @@ import json
 import logging
 import os
 from dataclasses import dataclass, field
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -29,6 +29,7 @@ from ontokit.schemas.compare import (
     ApplyResponse,
     BulkDecisionRequest,
     CompareChangeType,
+    CompareFilterSet,
     CompareIRI,
     CompareItem,
     CompareOrigin,
@@ -36,21 +37,28 @@ from ontokit.schemas.compare import (
     CompareResponse,
     CompareSummary,
     CompareValue,
+    DecisionClosureMark,
     DecisionFilter,
     DecisionListResponse,
+    DecisionPreviewMark,
+    DecisionPreviewRequest,
+    DecisionPreviewResponse,
     DecisionSetRequest,
     DecisionSetResponse,
+    DecisionValue,
     StoredDecision,
 )
 from ontokit.schemas.pull_request import PRCreate
 from ontokit.services.branch_lock import branch_write_locks, pull_request_write_locks
 from ontokit.services.commit_identity import resolve_commit_author
+from ontokit.services.compare_decision_closure import DecisionPlan, current_decision, plan_decisions
 from ontokit.services.compare_decision_service import (
     CompareDecisionService,
     DecisionError,
     DecisionInput,
 )
 from ontokit.services.compare_service import (
+    UNDECIDED,
     ApplyError,
     CompareFilters,
     CompareHierarchy,
@@ -61,6 +69,7 @@ from ontokit.services.compare_service import (
     apply_accepted,
     compare_cache,
     compare_graphs,
+    is_undecided,
     page_items,
     summarize,
 )
@@ -351,7 +360,7 @@ async def _decision_target(
     db: AsyncSession,
     git: GitRepositoryService,
     user: CurrentUser,
-    request: BulkDecisionRequest | DecisionSetRequest | ApplyRequest,
+    request: BulkDecisionRequest | DecisionSetRequest | DecisionPreviewRequest | ApplyRequest,
 ) -> _Comparison:
     comparison = await _comparison(
         project_id, db, git, user, request.base, request.head, require_editor=True
@@ -398,7 +407,7 @@ async def _store(
     user: CurrentUser,
     request: BulkDecisionRequest | DecisionSetRequest,
     comparison: _Comparison,
-    inputs: list[DecisionInput],
+    plan: DecisionPlan,
 ) -> DecisionSetResponse:
     try:
         updated = await CompareDecisionService(db).upsert(
@@ -408,14 +417,126 @@ async def _store(
             base_sha=comparison.base_sha,
             head_sha=comparison.head_sha,
             items=comparison.items,
-            inputs=inputs,
+            inputs=list(plan.inputs.values()),
             user_id=user.id,
         )
     except DecisionError as exc:
         await db.rollback()
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
     await db.commit()
-    return DecisionSetResponse(updated=updated)
+    return DecisionSetResponse(updated=updated, closure_applied=len(plan.closure))
+
+
+async def _marked_items(
+    db: AsyncSession, project_id: UUID, base: str, head: str, comparison: _Comparison
+) -> list[CompareItemData]:
+    decisions = CompareDecisionService(db)
+    marks = await decisions.load(project_id, base, head)
+    return decisions.apply(comparison.items, marks, comparison.base_sha, comparison.head_sha)
+
+
+def _scoped_inputs(
+    items: list[CompareItemData],
+    hierarchy: CompareHierarchy,
+    wanted: CompareFilterSet,
+    decision: str,
+    *,
+    overwrite: bool,
+    comment: str | None = None,
+) -> list[DecisionInput]:
+    if overwrite and not {"accepted", "rejected"}.intersection(wanted.decision):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "Overwrite requires a decision filter including accepted or rejected",
+        )
+    filters = CompareFilters(
+        change_type=wanted.change_type,
+        language=[value.lower() for value in wanted.language],
+        origin=wanted.origin,
+        entity_type=wanted.entity_type,
+        decision=wanted.decision or (UNDECIDED,),
+        entity=wanted.entity,
+        subtree=wanted.subtree,
+        hierarchy=hierarchy,
+    )
+    return [
+        DecisionInput(item.change_id, decision, None, comment)
+        for item in items
+        if (overwrite or is_undecided(item)) and filters.matches(item)
+    ]
+
+
+def _decision_plan(
+    items: list[CompareItemData], hierarchy: CompareHierarchy, inputs: list[DecisionInput]
+) -> DecisionPlan:
+    try:
+        return plan_decisions(items, hierarchy, inputs)
+    except DecisionError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+
+
+def _preview_mark(item: CompareItemData) -> DecisionPreviewMark:
+    return DecisionPreviewMark(
+        change_id=item.change_id,
+        iri=item.entity.iri,
+        current_decision=cast(DecisionValue | None, current_decision(item)),
+    )
+
+
+def _closure_mark(item: CompareItemData) -> DecisionClosureMark:
+    return DecisionClosureMark(
+        change_id=item.change_id,
+        iri=item.entity.iri,
+        current_decision=cast(DecisionValue | None, current_decision(item)),
+        label=item.entity.label,
+    )
+
+
+def _require_reversal_confirmation(plan: DecisionPlan, reverse_rejections: bool) -> None:
+    if plan.reverses_rejections and not reverse_rejections:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {
+                "code": "closure_rejected",
+                "reverses_rejections": [
+                    _closure_mark(item).model_dump() for item in plan.reverses_rejections
+                ],
+            },
+        )
+
+
+@router.post("/{project_id}/compare/decisions/preview", response_model=DecisionPreviewResponse)
+async def preview_decisions(
+    project_id: UUID,
+    request: DecisionPreviewRequest,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    git: Annotated[GitRepositoryService, Depends(get_git)],
+    user: RequiredUser,
+) -> DecisionPreviewResponse:
+    """Describe a decision's exact write scope and closure without storing marks."""
+    comparison = await _decision_target(project_id, db, git, user, request)
+    items = await _marked_items(db, project_id, request.base, request.head, comparison)
+    if request.filters is not None:
+        inputs = _scoped_inputs(
+            items,
+            comparison.hierarchy,
+            request.filters,
+            request.decision,
+            overwrite=request.overwrite,
+        )
+    else:
+        inputs = [
+            DecisionInput(change_id, request.decision) for change_id in request.change_ids or ()
+        ]
+    plan = _decision_plan(items, comparison.hierarchy, inputs)
+    return DecisionPreviewResponse(
+        will_change=len(plan.inputs),
+        will_overwrite=plan.will_overwrite,
+        closure=[_closure_mark(item) for item in plan.closure],
+        reverses_rejections=[_closure_mark(item) for item in plan.reverses_rejections],
+        overrides_acceptances=[_preview_mark(item) for item in plan.overrides_acceptances],
+        multi_parent_entities=plan.multi_parent_entities,
+    )
 
 
 @router.put("/{project_id}/compare/decisions", response_model=DecisionSetResponse)
@@ -438,7 +559,10 @@ async def set_decisions(
     ]
     async with branch_write_locks(db, project_id, {request.base, request.head}):
         await _require_current_refs(git, project_id, request.base, request.head, comparison)
-        return await _store(project_id, db, user, request, comparison, inputs)
+        items = await _marked_items(db, project_id, request.base, request.head, comparison)
+        plan = _decision_plan(items, comparison.hierarchy, inputs)
+        _require_reversal_confirmation(plan, request.reverse_rejections)
+        return await _store(project_id, db, user, request, comparison, plan)
 
 
 @router.post("/{project_id}/compare/decisions/bulk", response_model=DecisionSetResponse)
@@ -453,27 +577,26 @@ async def set_decisions_by_filter(
     comparison = await _decision_target(project_id, db, git, user, request)
     async with branch_write_locks(db, project_id, {request.base, request.head}):
         await _require_current_refs(git, project_id, request.base, request.head, comparison)
-        marks = await CompareDecisionService(db).load(project_id, request.base, request.head)
-        items = CompareDecisionService.apply(
-            comparison.items, marks, comparison.base_sha, comparison.head_sha
+        items = await _marked_items(db, project_id, request.base, request.head, comparison)
+        inputs = _scoped_inputs(
+            items,
+            comparison.hierarchy,
+            request.filters,
+            request.decision,
+            overwrite=request.overwrite,
+            comment=request.comment,
         )
-        wanted = request.filters
-        filters = CompareFilters(
-            change_type=wanted.change_type,
-            language=[value.lower() for value in wanted.language],
-            origin=wanted.origin,
-            entity_type=wanted.entity_type,
-            decision=wanted.decision,
-        )
-        inputs = [
-            DecisionInput(item.change_id, request.decision, None, request.comment)
-            for item in items
-            if filters.matches(item)
-        ]
-        if not inputs:
+        plan = _decision_plan(items, comparison.hierarchy, inputs)
+        if request.overwrite and request.expected_count != plan.will_overwrite:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                {"code": "count_mismatch", "will_overwrite": plan.will_overwrite},
+            )
+        _require_reversal_confirmation(plan, request.reverse_rejections)
+        if not plan.inputs:
             await db.commit()
-            return DecisionSetResponse(updated=0)
-        return await _store(project_id, db, user, request, comparison, inputs)
+            return DecisionSetResponse(updated=0, closure_applied=0)
+        return await _store(project_id, db, user, request, comparison, plan)
 
 
 @router.get("/{project_id}/compare/decisions", response_model=DecisionListResponse)
