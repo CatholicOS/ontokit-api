@@ -49,6 +49,7 @@ class _Counts:
     accepted: int = 0
     rejected: int = 0
     ai: int = 0
+    needs_parent: int = 0
 
     def record(self, decision: _DecisionBucket | None, ai: bool) -> None:
         self.matching += 1
@@ -63,6 +64,7 @@ class _Counts:
         self.accepted += other.accepted
         self.rejected += other.rejected
         self.ai += other.ai
+        self.needs_parent += other.needs_parent
 
 
 _ZERO_COUNTS = _Counts()
@@ -75,7 +77,7 @@ class ReviewHierarchy:
         kind: HierarchyKind,
         filters: CompareFilters | None = None,
     ) -> None:
-        self.kind = kind
+        self.kind: HierarchyKind = kind
         self.index = hierarchy
         self.nodes = {
             iri: node for (node_kind, iri), node in hierarchy.nodes.items() if node_kind == kind
@@ -226,6 +228,7 @@ class ReviewTree:
             for iri, move in self.structure.moves.items()
         }
         matching_moves: dict[str, bool] = {}
+        needs_parent: set[str] = set()
         unplaced = undecided_unplaced = 0
 
         for item in items:
@@ -241,6 +244,8 @@ class ReviewTree:
                 self._items[key].append(item)
                 if matches:
                     self._matching_ids.add(item.change_id)
+                    if kind == "class" and item.needs_parent:
+                        needs_parent.add(iri)
                     ai = item.origin in ("ai", "ai_edited")
                     if move_kind is None:
                         self._own_counts[iri].record(_decision_bucket(item), ai)
@@ -260,7 +265,7 @@ class ReviewTree:
         for iri, ai in matching_moves.items():
             if self.structure.in_scope(iri):
                 move_ids = set(self.structure.moves[iri].change_ids)
-                decisions = {
+                decisions: set[_DecisionBucket | None] = {
                     _decision_bucket(item)
                     for item in self._items[move_placements[iri]]
                     if item.change_id in move_ids
@@ -270,6 +275,8 @@ class ReviewTree:
                 if len(decisions) == 1:
                     decision = decisions.pop()
                 self._own_counts[iri].record(decision, ai)
+        for iri in needs_parent:
+            self._own_counts[iri].needs_parent = 1
         self._visible = self._matching_ancestors()
 
     def _matching_ancestors(self) -> set[str]:
@@ -360,6 +367,8 @@ class ReviewTree:
                         self_accepted=own_counts.accepted,
                         self_rejected=own_counts.rejected,
                         self_ai=own_counts.ai,
+                        needs_parent=totals.needs_parent,
+                        self_needs_parent=own_counts.needs_parent,
                     ),
                 )
             )

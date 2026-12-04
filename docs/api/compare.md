@@ -50,7 +50,8 @@ Entity and subtree filters can be combined and are bound to the cursor. Subtrees
       "after": {"kind": "literal", "value": "Arrendamiento", "language": "es", "datatype": null},
       "origin": "ai",
       "batch_id": "6c1e...",
-      "depends_on": "7a2d..."
+      "depends_on": "7a2d...",
+      "needs_parent": true
     }
   ],
   "next_cursor": null
@@ -88,6 +89,7 @@ Each item's `origin` and `batch_id` come from three ledgers, checked in order:
 
 1. **`ai_proposed_statements`** holds one row per statement an AI run proposed. Unit 3's draft intake writes it, and `StatementOriginService.record` writes it for any later caller.
    - **Exact match:** an item whose statement matches a row reads `ai`, with that row's batch. This covers both additions and removals.
+   - **Reviewer placement:** an exact match with source `compare_reparent` reads `human` with a null batch ID.
    - **Edited value:** an added value on a slot (entity, property, language) where the AI proposed something else reads `ai_edited`. This needs the AI's proposal to sit on the head branch, so it applies only when `head` is a branch name.
 2. **`translation_records`:** an added literal equal to a non-rejected machine translation reads `ai`. Its `batch_id` is null, because translation records have no batch.
 3. **`llm_generated_entities`:** a generated class's `entity_added` item, and the changes that depend on it, carry that class's origin.
@@ -99,12 +101,12 @@ Every other change reads `human`. The retention job purges statement proposals o
 Reviewer marks key on the project, `base`, `head` (as the client names them, usually branch names), and `change_id`. They survive sessions and new commits on the head.
 
 - **`GET /compare`** includes `decision` on each item: `{decision, edited_value, comment, user_id, updated_at, state, superseded_by}`, or null. The repeatable `decision` filter also accepts `needs_renewal`, which selects live items with a stale mark or a `supersedes` field. `summary.needs_renewal` gives the count across the whole comparison. `summary.by_decision` keeps the existing accepted, rejected, pending, and undecided counts.
-- **`PUT /compare/decisions`** takes `{base, head, base_sha, head_sha, decisions: [{change_id, decision, edited_value?, comment?}]}`, at most 500 entries.
+- **`PUT /compare/decisions`** takes `{base, head, base_sha, head_sha, decisions: [{change_id, decision, edited_value?, comment?}], reverse_rejections?, orphan_policy?, orphan_parent?}`, at most 500 entries.
   - `decision` is `accepted`, `rejected`, or `pending` (reset).
   - `edited_value` is replacement text for a label, definition, or annotation that is `_added` or `_changed`. It keeps the change's language and datatype and requires `accepted`.
-- **`POST /compare/decisions/preview`** takes `{base, head, base_sha, head_sha, decision, change_ids?, filters?, overwrite?}`. Supply exactly one of up to 500 explicit IDs or the same filters as `GET /compare`. Preview returns `will_change` (all marks the write would store), `will_overwrite` (accepted or rejected marks it would replace), `closure`, `reverses_rejections`, `overrides_acceptances`, and `multi_parent_entities` (the number of directly matched entities with more than one head parent). The first two lists hold `{change_id, iri, label, current_decision}`; `overrides_acceptances` omits the label. An unmarked change has `current_decision: null`. Preview stores nothing.
-- **`POST /compare/decisions/bulk`** takes `{base, head, base_sha, head_sha, filters, decision, comment?, overwrite?, expected_count?, reverse_rejections?}`. By default it selects only matching undecided changes, including marks reset to `pending`. To replace decided marks in the filter, set `overwrite: true`, include `accepted` or `rejected` in `filters.decision`, and pass the preview's `will_overwrite` as `expected_count`. A missing or mismatched count returns 409 with `detail.code: "count_mismatch"` and `detail.will_overwrite`. List view can clear decisions using `decision: "pending"` in filtered overwrite preview and bulk.
-- **PUT and bulk responses** return `{updated, closure_applied}`. Both writes store the closure and the selected decisions in the same transaction. A decided move partner requires the same bulk overwrite confirmation as a directly selected mark. Accepting changes also accepts required declarations. Rejecting an added entity also rejects its dependents, including edited acceptances. Move halves receive the same decision, including on reset. Superseded marks stay historical. A write that needs to accept a rejected dependency returns 409 with `detail.code: "closure_rejected"` and `detail.reverses_rejections` unless the client passes `reverse_rejections: true`.
+- **`POST /compare/decisions/preview`** takes `{base, head, base_sha, head_sha, decision, change_ids?, filters?, overwrite?}`. Supply exactly one of up to 500 explicit IDs or the same filters as `GET /compare`. Preview returns `will_change` (all marks the write would store), `will_overwrite` (accepted or rejected marks it would replace), `closure`, `reverses_rejections`, `overrides_acceptances`, `orphans`, and `multi_parent_entities` (the number of directly matched entities with more than one head parent). The first two lists hold `{change_id, iri, label, current_decision}`; `overrides_acceptances` omits the label. An unmarked change has `current_decision: null`. Preview stores nothing.
+- **`POST /compare/decisions/bulk`** takes `{base, head, base_sha, head_sha, filters, decision, comment?, overwrite?, expected_count?, reverse_rejections?, orphan_policy?, orphan_parent?}`. By default it selects only matching undecided changes, including marks reset to `pending`. To replace decided marks in the filter, set `overwrite: true`, include `accepted` or `rejected` in `filters.decision`, and pass the preview's `will_overwrite` as `expected_count`. A missing or mismatched count returns 409 with `detail.code: "count_mismatch"` and `detail.will_overwrite`. List view can clear decisions using `decision: "pending"` in filtered overwrite preview and bulk.
+- **PUT and bulk responses** return `{updated: number, closure_applied: number, head_sha?: string}`. Both writes store the closure and the selected decisions in the same transaction. A decided move partner requires the same bulk overwrite confirmation as a directly selected mark. Accepting changes also accepts required declarations. Rejecting an added entity also rejects its statements and subclass links, including edited acceptances. Preview lists incoming object-property assertions and see-also links in closure. Their stored marks are independent unless selected through their own subject or directly by the reviewer. Move halves receive the same decision, including on reset. Superseded marks stay historical. A write that needs to accept a rejected dependency returns 409 with `detail.code: "closure_rejected"` and `detail.reverses_rejections` unless the client passes `reverse_rejections: true`.
 - **`GET /compare/decisions?base=&head=`** lists stored marks with the same `state` and `superseded_by` fields. `orphaned` flags missing changes with no explicit replacement.
 
 A mark is `current` when its change still exists and its dependency fingerprint matches. The fingerprint covers the sorted change IDs on each new declaration the change depends on. Legacy null fingerprints are treated as empty. A missing change or changed fingerprint makes the mark `stale`. An explicit replacement makes it `superseded` and sets `superseded_by` to the new change ID. The replacement item carries `supersedes: {change_id, decision, edited_value}` when the previous proposal was accepted or rejected. The replacement needs its own decision. The List view reads `state` to distinguish stale and superseded marks.
@@ -112,6 +114,37 @@ A mark is `current` when its change still exists and its dependency fingerprint 
 Preview and both decision writes need editor or above. `base_sha` and `head_sha` are the commits the reviewer saw. If either ref has moved, the server stores nothing and answers 409 with the current SHAs. An unknown `change_id`, or an edit on a change that cannot take one, answers 422, and nothing in that request is stored.
 
 A cursor is scoped to the project and ref names even when the SHAs match. With a decision or origin filter, a membership change invalidates the cursor. Reload from the first page after a 409.
+
+### Reviewing orphans
+
+The additional preview field has this shape.
+
+```ts
+type Orphan = {
+  iri: string
+  label: string
+  change_ids: string[]
+  added_in_draft: boolean
+  descendant_count: number
+  surviving_parents: string[]
+  suggested_parents: { iri: string; label: string; reason: string }[]
+}
+type OrphanPreviewFields = { orphans: Orphan[] }
+```
+
+Rejection checks retained base parent links and unrejected draft links across the comparison. A class with another parent or a move that returns to its base placement is excluded from the list. Suggestions put the rejected class's parents before the orphan's base parents.
+
+PUT and bulk return 409 `{"detail":{"code":"orphans_need_decision","orphans":[...]}}` without a write when a policy is required. Use `reject_descendants` to reject the orphaned draft additions and their added subtrees in the same transaction. Use `reparent` to accept a replacement subclass link while keeping the rejected original in the ledger. Its `orphan_parent` can override the first suggestion and has to be a surviving in-project class that does not create a cycle. Reparenting returns the current `head_sha`. Use `leave_undecided` to retain the children for review. Compare and Next expose `needs_parent: boolean` on their change items.
+
+The same 409 protects accepting a class without an eligible named parent link. Reparent or cancel the request. Apply also excludes parentless added classes with historical acceptances.
+
+These 200 responses were recorded with a PUT rejection of Parent in the bare Git and SQLite fixture. Child had only Parent and Grandchild was under Child. Shared retained Party as a second parent. The contract includes the common request body. [Recorded policy examples](compare-review-tree-contract.md#recorded-orphan-policy-writes)
+
+| Policy in the request | Recorded response |
+|---|---|
+| `"orphan_policy": "reject_descendants"` | `{"updated":8,"closure_applied":7}` |
+| `"orphan_policy": "reparent"` | `{"updated":6,"closure_applied":5,"head_sha":"be338407a0b6e8992087c85e9b21140656e059d9"}` |
+| `"orphan_policy": "leave_undecided"` | `{"updated":4,"closure_applied":3}` |
 
 ## Tree
 
@@ -121,7 +154,7 @@ All three routes use the same project read access, `base` and `head` refs as `GE
 - **`GET /compare/locate`** takes one `entity` IRI and returns `{paths}`. It returns up to ten root-to-entity IRI paths, preferring head-side parent links, or 404 if the entity is absent from the chosen hierarchy.
 - **`GET /compare/next`** takes the compare filters, optional `after` change ID, and `direction` (`next` by default or `prev`). It returns `{change, path}` in depth-first, label-sorted tree order, with each entity's changes in the usual compare order. When the `decision` filter is omitted, it selects undecided changes, including pending marks. An anchor remains valid when its decision changes. Without an anchor, next starts at the first match and prev at the last. At either end or with an unknown anchor, it returns `{change: null, path: []}`.
 
-A tree node has `iri`, `label`, `entity_type`, `status` (`added`, `removed`, `changed`, `moved`, `moved_from`, or `unchanged`), `moved_from` and `moved_to` IRI lists, `has_children`, and `counts`. The subtree counts are `matching`, `undecided`, `accepted`, `rejected`, and `ai`. The row counts are `self_matching`, `self_undecided`, `self_accepted`, `self_rejected`, and `self_ai`. AI counts include matching `ai` and `ai_edited` changes. Decision counts use current marks and treat unmarked items and current pending marks as undecided.
+A tree node has `iri`, `label`, `entity_type`, `status` (`added`, `removed`, `changed`, `moved`, `moved_from`, or `unchanged`), `moved_from` and `moved_to` IRI lists, `has_children`, and `counts`. The subtree counts are `matching`, `undecided`, `accepted`, `rejected`, and `ai`. The row counts are `self_matching`, `self_undecided`, `self_accepted`, `self_rejected`, and `self_ai`. `needs_parent` counts flagged classes with a matching change in the subtree and `self_needs_parent` is the count on that row. AI counts include matching `ai` and `ai_edited` changes. Decision counts use current marks and treat unmarked items and current pending marks as undecided.
 
 The tree includes matching rows and their ancestors and counts a shared descendant once per subtree. A removed entity uses its base parent links. A matching move appears as `moved` under its head parents and as a terminal `moved_from` ghost under each old parent in scope. The ghost has zero counts. The structural changes count together as one decision unit at the head placement. Subtree filters can still select those structural items through an old parent or the moved entity. An empty parent list is represented by `[]`.
 
@@ -131,7 +164,7 @@ At the roots only, `unplaced` holds `matching` and `undecided` counts for anonym
 
 `POST /api/v1/projects/{project_id}/compare/apply` takes `{base, head, base_sha, head_sha, title?, description?}` and returns 201 for a new PR or 200 when reusing an existing PR. Both responses include `{branch, commit_sha, applied, pull_request_number, pull_request_id, already_existed, left_out}`.
 
-The server starts from the base commit and applies current `accepted` changes whose declaration dependencies are also eligible, removals first and then additions. An addition copies its statement from the head, with blank-node structures included, or uses the reviewer's edited value. An accepted `entity_removed` removes every statement about the entity. The server serializes the result deterministically, commits it to `review/<head>-<8 hex>` from the base commit, and opens a pull request into `base` through the normal pull request service. Merge, locks, and change history follow the existing path. Rejected, pending, and undecided changes stay out. `left_out` counts unmarked and pending items under `undecided`, excluded acceptances under `stale` and `superseded` (including historical marks), and current acceptances dropped with an ineligible dependency under `dependency_left_out`. The caller owns the new review branch, so an editor can delete it like any branch they created.
+The server starts from the base commit and applies current `accepted` changes whose declaration dependencies are also eligible, removals first and then additions. An addition copies its statement from the head, with blank-node structures included, or uses the reviewer's edited value. An accepted `entity_removed` removes every statement about the entity. The server serializes the result deterministically, commits it to `review/<head>-<8 hex>` from the base commit, and opens a pull request into `base` through the normal pull request service. Merge, locks, and change history follow the existing path. Rejected, pending, and undecided changes stay out. `left_out` counts unmarked and pending items under `undecided`, excluded acceptances under `stale` and `superseded` (including historical marks), and current acceptances dropped with an ineligible dependency under `dependency_left_out`. `left_out.needs_parent` gives the count of distinct classes flagged or excluded for missing an eligible named parent. When no changes are eligible and this count is positive, the 422 body reports `{detail: {message: "No changes are eligible to apply", left_out}}`. The caller owns the new review branch, so an editor can delete it like any branch they created.
 
 | Code | When |
 |---|---|

@@ -4,8 +4,8 @@ Three ledgers say where AI content came from, checked in this order:
 
 1. ``ai_proposed_statements``: statements an AI run proposed (draft intake and
    later writers). An exact statement match on the named head branch reads
-   ``ai``. An unambiguous replacement of a single AI proposal in the same
-   statement slot reads ``ai_edited``.
+   ``ai``. A reviewer-authored reparent link reads ``human``. An unambiguous
+   replacement of a single AI proposal in the same statement slot reads ``ai_edited``.
 2. ``translation_records``: machine translations. An added literal with a
    matching committed annotation and non-rejected record reads ``ai``.
 3. ``llm_generated_entities``: generated classes. The entity's creation and
@@ -85,6 +85,9 @@ def _item_statement(item: CompareItem) -> tuple[str, str] | None:
     return action, digest
 
 
+COMPARE_REPARENT_SOURCE = "compare_reparent"
+
+
 class StatementOriginService:
     def __init__(self, db: AsyncSession) -> None:
         self._db = db
@@ -102,7 +105,7 @@ class StatementOriginService:
         items = result.items
         if not items:
             return items
-        exact: dict[tuple[str, str], UUID] = {}
+        exact: dict[tuple[str, str], UUID | None] = {}
         slots: dict[StatementSlot, tuple[str, UUID] | None] = {}
         if head_branch is not None:
             subjects = sorted({i.entity.iri for i in items})
@@ -111,6 +114,7 @@ class StatementOriginService:
                     AIProposedStatement.action,
                     AIProposedStatement.statement_hash,
                     AIProposedStatement.batch_id,
+                    AIProposedStatement.source,
                     AIProposedStatement.subject,
                     AIProposedStatement.predicate,
                     AIProposedStatement.object_kind,
@@ -125,9 +129,10 @@ class StatementOriginService:
                 .order_by(AIProposedStatement.created_at, AIProposedStatement.id)
             )
             # Ascending order: the newest proposal for a key wins.
-            for action, digest, batch, subject, predicate, kind, language, datatype in rows:
-                exact[action, digest] = batch
-                if action == "add":
+            for action, digest, batch, source, subject, predicate, kind, language, datatype in rows:
+                is_review = source == COMPARE_REPARENT_SOURCE
+                exact[action, digest] = None if is_review else batch
+                if action == "add" and not is_review:
                     slot = subject, predicate, kind, language, datatype
                     previous = slots.get(slot, (digest, batch))
                     slots[slot] = (digest, batch) if previous and previous[0] == digest else None
@@ -168,9 +173,11 @@ class StatementOriginService:
         tagged: list[CompareItem] = []
         for item, entity_tagged in zip(items, fallback, strict=True):
             key = _item_statement(item)
-            batch = exact.get(key) if key is not None else None
-            if batch is not None:
-                tagged.append(replace(item, origin="ai", batch_id=str(batch)))
+            if key is not None and key in exact:
+                batch = exact[key]
+                tagged.append(
+                    replace(item, origin="ai", batch_id=str(batch)) if batch is not None else item
+                )
                 continue
             after = item.after
             if key is not None and key[0] == "add" and after is not None:

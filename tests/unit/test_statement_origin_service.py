@@ -401,3 +401,26 @@ async def test_uncommitted_translation_does_not_tag_human_text(
     tagged = await StatementOriginService(_async(session)).tag(PROJECT_ID, result)
     item = _find(tagged, "Party", "label_added", "es")
     assert (item.origin, item.batch_id) == ("human", None)
+
+
+async def test_reviewer_authored_parent_is_human_when_it_replaces_an_ai_proposal(
+    session: Session, result: CompareResult
+) -> None:
+    proposal = _find(result.items, "Lease", "parent_added")
+    await _record(session, [proposal])
+    revised = compare_graphs(
+        _graph(BASE), _graph(HEAD.replace("rdfs:subClassOf :Contract", "rdfs:subClassOf :Party"))
+    )
+    replacement = _find(revised.items, "Lease", "parent_added")
+    service = StatementOriginService(_async(session))
+    await service.record(
+        project_id=PROJECT_ID,
+        batch_id=uuid4(),
+        branch="draft",
+        items=[replacement],
+        source="compare_reparent",
+        user_id="reviewer",
+    )
+    tagged = await service.tag(PROJECT_ID, revised, head_branch="draft")
+    item = _find(tagged, "Lease", "parent_added")
+    assert (item.origin, item.batch_id) == ("human", None)

@@ -87,6 +87,12 @@ syntax is incompatible with the Python 3.11 typing target. The checker runner
 leaves the runtime environment and `uv.lock` unchanged; a stale lock or failed
 sync stops the check. Keep `uv run pyright ontokit/` for the advisory check.
 
+Run `bash scripts/ci-local.sh` before you push. It runs the same commands as the
+`lint` and `pyright` jobs in `.github/workflows/release.yml`: `ruff check`,
+`ruff format --check`, `scripts/typecheck.sh`, and `uv run pyright ontokit/`.
+Each job fails the pull request check when it reports an error, so a clean local
+run of that script matches CI.
+
 `AUTH_MODE=disabled` means **read and suggest only**: safe reads retain the shared
 anonymous identity, and anonymous suggestion sessions remain available. Routes
 using `RequiredUser` or `RequiredUserWithToken` return 403 for methods other than

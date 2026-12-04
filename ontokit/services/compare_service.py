@@ -201,6 +201,7 @@ class CompareItem:
     depends_on_ids: tuple[str, ...] = ()
     decision: DecisionMark | None = None
     supersedes: SupersededDecision | None = None
+    needs_parent: bool = False
 
     def needs_renewal(self) -> bool:
         return self.supersedes is not None or (
@@ -254,7 +255,9 @@ class CompareHierarchy:
     move_changes: Mapping[str, HierarchyKind] = field(default_factory=lambda: MappingProxyType({}))
 
     def subtree(self, iri: str) -> set[tuple[HierarchyKind, str]]:
-        pending = [(kind, iri) for kind, _ in _HIERARCHY_PREDICATES if (kind, iri) in self.nodes]
+        pending: list[tuple[HierarchyKind, str]] = [
+            (kind, iri) for kind, _ in _HIERARCHY_PREDICATES if (kind, iri) in self.nodes
+        ]
         seen: set[tuple[HierarchyKind, str]] = set()
         while pending:
             key = pending.pop()
@@ -788,7 +791,7 @@ def _build_hierarchy(
     head_types: Mapping[str, str],
     items: Sequence[CompareItem],
 ) -> CompareHierarchy:
-    by_kind = {
+    by_kind: dict[HierarchyKind, tuple[dict[str, set[str]], dict[str, set[str]]]] = {
         kind: (
             _side_hierarchy(base, base_types, kind, predicate),
             _side_hierarchy(head, head_types, kind, predicate),
@@ -821,7 +824,9 @@ def _build_hierarchy(
 
     # Use the same structural change groups for placement and decision closure.
     move_items: dict[tuple[HierarchyKind, str], list[CompareItem]] = defaultdict(list)
-    kinds_by_predicate = {str(predicate): kind for kind, predicate in _HIERARCHY_PREDICATES}
+    kinds_by_predicate: dict[str, HierarchyKind] = {
+        str(predicate): kind for kind, predicate in _HIERARCHY_PREDICATES
+    }
     for item in items:
         if item.change_type in {"parent_added", "parent_removed"}:
             item_kind = kinds_by_predicate.get(item.property)

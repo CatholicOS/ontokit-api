@@ -1,5 +1,8 @@
 from dataclasses import replace
+from statistics import median
+from time import perf_counter
 
+from ontokit.schemas.compare import DecisionOrphan
 from ontokit.services.compare_decision_closure import plan_decisions
 from ontokit.services.compare_decision_service import DecisionInput
 from ontokit.services.compare_service import DecisionMark, compare_graphs
@@ -19,7 +22,7 @@ def test_accepting_dependent_requires_reversing_its_rejected_declaration() -> No
     assert plan.will_overwrite == 1
 
 
-def test_rejecting_new_class_pulls_in_four_dependents_and_preserves_other_marks() -> None:
+def test_rejecting_new_class_reports_inbound_reference_without_writing_it() -> None:
     result = compare_graphs(
         graph(":Old a owl:Class ."),
         graph("""
@@ -37,8 +40,11 @@ def test_rejecting_new_class_pulls_in_four_dependents_and_preserves_other_marks(
     plan = plan_decisions(
         items, result.hierarchy, [DecisionInput(declaration.change_id, "rejected")]
     )
-    assert len(plan.closure) == 4
-    assert len(plan.inputs) == 5
+    assert len(plan.closure) == 3
+    assert len(plan.inputs) == 4
+    assert [item.property for item in plan.preview_only] == [
+        "http://www.w3.org/2000/01/rdf-schema#seeAlso"
+    ]
     assert {entry.decision for entry in plan.inputs.values()} == {"rejected"}
     assert [item.language for item in plan.overrides_acceptances] == ["es"]
 
@@ -71,3 +77,55 @@ def test_rejecting_declaration_does_not_preview_an_override_of_superseded_histor
     assert plan.closure == []
     assert plan.overrides_acceptances == []
     assert plan.will_overwrite == 0
+
+
+def test_parent_rejection_reports_only_the_class_losing_its_last_placement() -> None:
+    result = compare_graphs(
+        graph(":Root a owl:Class . :Moved a owl:Class ; rdfs:subClassOf :Root ."),
+        graph("""
+            :Root a owl:Class .
+            :Parent a owl:Class ; rdfs:subClassOf :Root .
+            :Child a owl:Class ; rdfs:subClassOf :Parent .
+            :Shared a owl:Class ; rdfs:subClassOf :Parent, :Root .
+            :Moved a owl:Class ; rdfs:subClassOf :Parent .
+        """),
+    )
+    parent = next(
+        item
+        for item in result.items
+        if item.entity.label == "Parent" and item.change_type == "entity_added"
+    )
+    plan = plan_decisions(
+        result.items, result.hierarchy, [DecisionInput(parent.change_id, "rejected")]
+    )
+    assert [orphan.label for orphan in plan.orphans] == ["Child"]
+    assert [parent.label for parent in plan.orphans[0].suggested_parents] == ["Root"]
+
+
+def test_5000_change_orphan_planning_budget() -> None:
+    base = graph(":Root a owl:Class .")
+    draft = ":Root a owl:Class . :Parent a owl:Class ; rdfs:subClassOf :Root . "
+    draft += "".join(f":Child{i:03} a owl:Class ; rdfs:subClassOf :Parent . " for i in range(200))
+    draft += "".join(f':Root rdfs:comment "Note {i}" . ' for i in range(4598))
+    result = compare_graphs(base, graph(draft))
+    assert len(result.items) == 5_000
+    parent = next(
+        item
+        for item in result.items
+        if item.entity.label == "Parent" and item.change_type == "entity_added"
+    )
+    times = []
+    for _ in range(6):
+        start = perf_counter()
+        plan = plan_decisions(
+            result.items, result.hierarchy, [DecisionInput(parent.change_id, "rejected")]
+        )
+        payload = [
+            DecisionOrphan.model_validate(orphan).model_dump_json() for orphan in plan.orphans
+        ]
+        times.append(perf_counter() - start)
+        assert len(payload) == 200
+        assert len(plan.inputs) == 202
+    warm_median = median(times[1:])
+    print(f"5,000 changes, 200 orphans: first={times[0]:.3f}s warm median={warm_median:.3f}s")
+    assert warm_median < 0.15

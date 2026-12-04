@@ -83,6 +83,7 @@ class CompareItem(BaseModel):
     )
     decision: CompareDecisionMark | None = None
     supersedes: SupersededDecision | None = None
+    needs_parent: bool = False
 
 
 class ComparePullRequest(BaseModel):
@@ -163,9 +164,27 @@ class _DecisionTarget(BaseModel):
     head_sha: str = Field(min_length=7, max_length=64, pattern=r"^[0-9a-f]+$")
 
 
-class DecisionSetRequest(_DecisionTarget):
-    decisions: list[DecisionEntry] = Field(min_length=1, max_length=500)
+class _DecisionWrite(_DecisionTarget):
     reverse_rejections: bool = False
+    orphan_policy: Literal["reject_descendants", "reparent", "leave_undecided"] | None = None
+    orphan_parent: CompareIRI | None = None
+
+    @model_validator(mode="after")
+    def validate_orphan_parent(self) -> _DecisionWrite:
+        if self.orphan_parent is not None and self.orphan_policy != "reparent":
+            raise ValueError("orphan_parent requires the reparent policy")
+        return self
+
+
+class DecisionSetRequest(_DecisionWrite):
+    decisions: list[DecisionEntry] = Field(min_length=1, max_length=500)
+    overwrite: bool = Field(
+        default=False,
+        description=(
+            "Confirms a reject_descendants cascade that would overturn accepted marks; "
+            "has no other effect on PUT."
+        ),
+    )
 
 
 class CompareFilterSet(BaseModel):
@@ -178,13 +197,12 @@ class CompareFilterSet(BaseModel):
     subtree: CompareIRI | None = None
 
 
-class BulkDecisionRequest(_DecisionTarget):
+class BulkDecisionRequest(_DecisionWrite):
     filters: CompareFilterSet
     decision: DecisionValue
     comment: str | None = Field(default=None, max_length=4_000)
     overwrite: bool = False
     expected_count: int | None = Field(default=None, ge=0)
-    reverse_rejections: bool = False
 
 
 class DecisionPreviewRequest(_DecisionTarget):
@@ -212,6 +230,38 @@ class DecisionClosureMark(DecisionPreviewMark):
     label: str
 
 
+class OrphanParentSuggestion(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    iri: str
+    label: str
+    reason: str
+
+
+class DecisionOrphan(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    iri: str
+    label: str
+    change_ids: list[str]
+    added_in_draft: bool
+    descendant_count: int
+    surviving_parents: list[str]
+    suggested_parents: list[OrphanParentSuggestion]
+
+
+class CascadeOverwrite(BaseModel):
+    accepted: int
+    rejected: int
+
+
+class DecisionCascade(BaseModel):
+    """What reject_descendants would write beyond the selection and its closure."""
+
+    changes: int
+    will_overwrite: CascadeOverwrite
+
+
 class DecisionPreviewResponse(BaseModel):
     will_change: int
     will_overwrite: int
@@ -219,11 +269,14 @@ class DecisionPreviewResponse(BaseModel):
     reverses_rejections: list[DecisionClosureMark]
     overrides_acceptances: list[DecisionPreviewMark]
     multi_parent_entities: int
+    orphans: list[DecisionOrphan]
+    cascade: DecisionCascade | None = None
 
 
 class DecisionSetResponse(BaseModel):
     updated: int
     closure_applied: int
+    head_sha: str | None = None
 
 
 class StoredDecision(_DecisionStateFields):
@@ -264,6 +317,7 @@ class ApplyLeftOut(BaseModel):
     stale: int = 0
     superseded: int = 0
     dependency_left_out: int = 0
+    needs_parent: int = 0
 
 
 class ApplyResponse(BaseModel):
@@ -309,6 +363,8 @@ class CompareTreeCounts(CompareUnplacedCounts):
     self_accepted: int
     self_rejected: int
     self_ai: int
+    needs_parent: int
+    self_needs_parent: int
 
 
 class CompareTreeNode(BaseModel):
