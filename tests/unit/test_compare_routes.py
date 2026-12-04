@@ -1,0 +1,240 @@
+"""Route tests for GET /api/v1/projects/{id}/compare against a real bare repository."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import UUID
+
+import pytest
+from fastapi.testclient import TestClient
+
+from ontokit.api.routes.compare import get_git
+from ontokit.git.bare_repository import BareGitRepositoryService
+from ontokit.main import app
+from ontokit.services.compare_service import compare_cache
+
+PROJECT_ID = UUID("12345678-1234-5678-1234-567812345678")
+URL = f"/api/v1/projects/{PROJECT_ID}/compare"
+
+ORIGINAL = b"""@prefix : <http://example.org/onto#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+:Contract a owl:Class ; rdfs:label "Contract"@en .
+:Party a owl:Class ; rdfs:label "Party"@en .
+"""
+
+DRAFT = b"""@prefix : <http://example.org/onto#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+:Contract a owl:Class ; rdfs:label "Contract"@en ; rdfs:label "Contrato"@es .
+:Party a owl:Class ; rdfs:label "Party"@en ; rdfs:label "Parte"@es ;
+    rdfs:seeAlso :Contract .
+:Lease a owl:Class ; rdfs:label "Lease"@en ; rdfs:subClassOf :Contract .
+"""
+
+
+@pytest.fixture
+def git(tmp_path: Path) -> Iterator[BareGitRepositoryService]:
+    service = BareGitRepositoryService(base_path=str(tmp_path))
+    service.initialize_repository(
+        project_id=PROJECT_ID,
+        ontology_content=ORIGINAL,
+        filename="ontology.ttl",
+        author_name="Test User",
+        author_email="test@example.com",
+        project_name="Compare",
+    )
+    service.create_branch(PROJECT_ID, "draft", "main")
+    service.commit_changes(
+        project_id=PROJECT_ID,
+        ontology_content=DRAFT,
+        filename="ontology.ttl",
+        message="AI enrichment",
+        branch_name="draft",
+    )
+    app.dependency_overrides[get_git] = lambda: service
+    compare_cache.clear()
+    yield service
+    compare_cache.clear()
+
+
+@pytest.fixture
+def project_service() -> Iterator[MagicMock]:
+    project = MagicMock()
+    project.source_file_path = f"projects/{PROJECT_ID}/ontology.ttl"
+    project.git_ontology_path = "ontology.ttl"
+    service = MagicMock()
+    service.get = AsyncMock(return_value=project)
+    with patch("ontokit.api.routes.compare.get_project_service", return_value=service):
+        yield service
+
+
+@pytest.fixture
+def origins() -> Iterator[AsyncMock]:
+    resolve = AsyncMock(return_value={})
+    with patch("ontokit.api.routes.compare.AIOriginService") as cls:
+        cls.return_value.resolve = resolve
+        yield resolve
+
+
+@pytest.mark.usefixtures("project_service")
+class TestCompareRoute:
+    def test_lists_changes_between_branches(
+        self,
+        authed_client: tuple[TestClient, AsyncMock],
+        git: BareGitRepositoryService,
+        origins: AsyncMock,
+    ) -> None:
+        client, _ = authed_client
+        response = client.get(URL, params={"base": "main", "head": "draft"})
+        assert response.status_code == 200, response.text
+        data = response.json()
+        repo = git.get_repository(PROJECT_ID)
+        assert data["base_sha"] == repo.get_branch_commit_hash("main")
+        assert data["head_sha"] == repo.get_branch_commit_hash("draft")
+        assert data["summary"]["by_change_type"] == {
+            "edge_added": 1,
+            "entity_added": 1,
+            "label_added": 3,
+            "parent_added": 1,
+        }
+        assert data["summary"]["by_language"] == {"en": 1, "es": 2}
+        assert data["summary"]["entities_changed"] == 3
+        assert data["total"] == 6
+        # Grouped by entity label: Contract, Lease, Party.
+        assert [i["entity"]["label"] for i in data["items"]] == [
+            "Contract",
+            "Lease",
+            "Lease",
+            "Lease",
+            "Party",
+            "Party",
+        ]
+        lease = data["items"][1]
+        assert lease["change_type"] == "entity_added"
+        assert {i["depends_on"] for i in data["items"][2:4]} == {lease["change_id"]}
+        origins.assert_awaited_once()
+        assert set(origins.await_args.args[1]) == {"http://example.org/onto#Lease"}
+
+    def test_change_ids_repeat_across_calls_and_commit_refs(
+        self,
+        authed_client: tuple[TestClient, AsyncMock],
+        git: BareGitRepositoryService,
+        origins: AsyncMock,  # noqa: ARG002
+    ) -> None:
+        client, _ = authed_client
+        first = client.get(URL, params={"base": "main", "head": "draft"}).json()
+        compare_cache.clear()
+        repo = git.get_repository(PROJECT_ID)
+        by_sha = client.get(
+            URL,
+            params={
+                "base": repo.get_branch_commit_hash("main"),
+                "head": repo.get_branch_commit_hash("draft"),
+            },
+        ).json()
+        assert [i["change_id"] for i in first["items"]] == [i["change_id"] for i in by_sha["items"]]
+
+    def test_origin_from_ledger_and_filter(
+        self,
+        authed_client: tuple[TestClient, AsyncMock],
+        git: BareGitRepositoryService,  # noqa: ARG002
+        origins: AsyncMock,
+    ) -> None:
+        origins.return_value = {
+            "http://example.org/onto#Lease": {"origin": "ai", "batch_id": "b-9", "model": "m"}
+        }
+        client, _ = authed_client
+        data = client.get(URL, params={"base": "main", "head": "draft", "origin": "ai"}).json()
+        assert data["total"] == 3
+        assert {(i["origin"], i["batch_id"]) for i in data["items"]} == {("ai", "b-9")}
+        assert data["summary"]["by_origin"] == {"ai": 3, "human": 3}
+
+    def test_paging_and_stale_cursor(
+        self,
+        authed_client: tuple[TestClient, AsyncMock],
+        git: BareGitRepositoryService,
+        origins: AsyncMock,  # noqa: ARG002
+    ) -> None:
+        client, _ = authed_client
+        params = {"base": "main", "head": "draft", "limit": "4"}
+        first = client.get(URL, params=params).json()
+        assert len(first["items"]) == 4
+        second = client.get(URL, params={**params, "cursor": first["next_cursor"]}).json()
+        assert len(second["items"]) == 2
+        assert second["next_cursor"] is None
+
+        git.commit_changes(
+            project_id=PROJECT_ID,
+            ontology_content=DRAFT + b':Party rdfs:comment "moved" .\n',
+            filename="ontology.ttl",
+            message="Head moves",
+            branch_name="draft",
+        )
+        stale = client.get(URL, params={**params, "cursor": first["next_cursor"]})
+        assert stale.status_code == 409
+
+    def test_language_and_change_type_filters(
+        self,
+        authed_client: tuple[TestClient, AsyncMock],
+        git: BareGitRepositoryService,  # noqa: ARG002
+        origins: AsyncMock,  # noqa: ARG002
+    ) -> None:
+        client, _ = authed_client
+        data = client.get(
+            URL,
+            params={
+                "base": "main",
+                "head": "draft",
+                "change_type": "label_added",
+                "language": "ES",
+            },
+        ).json()
+        assert data["total"] == 2
+        assert {i["after"]["value"] for i in data["items"]} == {"Contrato", "Parte"}
+
+    @pytest.mark.parametrize(
+        ("params", "code"),
+        [
+            ({"base": "main", "head": "nope"}, 404),
+            ({"base": "main", "head": "draft", "change_type": "bogus"}, 422),
+            ({"base": "main", "head": "draft", "limit": "501"}, 422),
+            ({"base": "main", "head": "draft", "cursor": "garbage"}, 422),
+            ({"base": "main"}, 422),
+        ],
+    )
+    def test_rejects_bad_requests(
+        self,
+        authed_client: tuple[TestClient, AsyncMock],
+        git: BareGitRepositoryService,  # noqa: ARG002
+        origins: AsyncMock,  # noqa: ARG002
+        params: dict[str, str],
+        code: int,
+    ) -> None:
+        client, _ = authed_client
+        assert client.get(URL, params=params).status_code == code
+
+    def test_oversized_comparison_answers_413(
+        self,
+        authed_client: tuple[TestClient, AsyncMock],
+        git: BareGitRepositoryService,  # noqa: ARG002
+        origins: AsyncMock,  # noqa: ARG002
+    ) -> None:
+        client, _ = authed_client
+        with patch("ontokit.api.routes.compare.MAX_COMPARE_CHANGES", 2):
+            response = client.get(URL, params={"base": "main", "head": "draft"})
+        assert response.status_code == 413
+
+    def test_access_check_runs_first(
+        self,
+        authed_client: tuple[TestClient, AsyncMock],
+        git: BareGitRepositoryService,  # noqa: ARG002
+        project_service: MagicMock,
+    ) -> None:
+        from fastapi import HTTPException
+
+        project_service.get.side_effect = HTTPException(status_code=403, detail="no")
+        client, _ = authed_client
+        assert client.get(URL, params={"base": "main", "head": "draft"}).status_code == 403

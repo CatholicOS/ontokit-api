@@ -1,0 +1,96 @@
+# Entity-level compare API
+
+Status: built on `claude/compare-review-1204` (2026-12-04). This file is the authoritative contract; the web session codes against it.
+
+## Request
+
+`GET /api/v1/projects/{project_id}/compare`
+
+| Parameter | Required | Notes |
+|---|---|---|
+| `base` | yes | Branch name or commit hash. At most 255 characters, no NUL. |
+| `head` | yes | Branch name or commit hash. Same limits. |
+| `change_type` | no | Repeatable. One of the change types below. At most 50 values. |
+| `language` | no | Repeatable. Matched case-insensitively against the literal's language tag. Items without a tag never match. At most 50 values. |
+| `origin` | no | Repeatable. `human`, `ai`, or `ai_edited`. |
+| `entity_type` | no | Repeatable. `class`, `object_property`, `datatype_property`, `annotation_property`, `property`, `individual`, or `axiom`. |
+| `limit` | no | 1 to 500, default 100. This is the response cap. |
+| `cursor` | no | The `next_cursor` from the previous page. At most 512 characters. |
+
+Access follows project read access, the same check as `GET /revisions/diff`.
+
+## Response
+
+```json
+{
+  "base": "main",
+  "head": "draft/ai-2026-12-04",
+  "base_sha": "3f1c...",
+  "head_sha": "9ab0...",
+  "summary": {
+    "by_change_type": {"entity_added": 1, "label_added": 3},
+    "by_language": {"en": 1, "es": 2},
+    "by_origin": {"ai": 3, "human": 1},
+    "entities_changed": 3,
+    "total_changes": 4
+  },
+  "total": 4,
+  "items": [
+    {
+      "change_id": "1d0f5c0b8e3a4f6a9c2b7d1e0f3a5b6c",
+      "entity": {"iri": "http://example.org/onto#Lease", "type": "class", "label": "Lease"},
+      "change_type": "label_added",
+      "property": "http://www.w3.org/2000/01/rdf-schema#label",
+      "language": "es",
+      "before": null,
+      "after": {"kind": "literal", "value": "Arrendamiento", "language": "es", "datatype": null},
+      "origin": "ai",
+      "batch_id": "6c1e...",
+      "depends_on": "7a2d..."
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+## Changes to the handoff sketch
+
+1. **`before` and `after` are objects**, not strings: `{kind, value, language, datatype}`. `kind` is `literal`, `iri`, or `blank`. A blank value is a canonical rendering of the anonymous structure, such as a restriction or a list, so the web can show it and the API can match it later.
+2. **`axiom_added` and `axiom_removed`** are new change types. They cover anonymous axioms that no named entity refers to, such as `owl:AllDisjointClasses`. Their entity IRI is `urn:ontokit:axiom:<hash>`, their type is `axiom`, and their `property` is empty.
+3. **`depends_on`** is new. It names the `entity_added` item that every other change on a new entity needs. When the expert rejects the entity, the web should reject its dependents with it. Changes on a removed entity carry no dependency, because applying `entity_removed` must remove the entity's remaining statements (Unit 5).
+4. **`total`** counts the items that match the filters. `summary` always covers the whole comparison, so filter chips can show counts.
+5. **`summary.total_changes`** is new.
+
+## Change types
+
+`entity_added`, `entity_removed`, `label_*`, `definition_*`, `annotation_*` (each `_added`, `_changed`, `_removed`), `parent_added`, `parent_removed`, `edge_added`, `edge_removed`, `axiom_added`, `axiom_removed`.
+
+- **Label**: `rdfs:label`, `skos:prefLabel`, `skos:altLabel`, `dcterms:title`, `dc:title` with a literal value.
+- **Definition**: `skos:definition` or `IAO_0000115` with a literal value.
+- **Annotation**: any other predicate with a literal value.
+- **Parent**: `rdfs:subClassOf` or `rdfs:subPropertyOf` to a named IRI.
+- **Edge**: every other statement whose value is an IRI or blank node. A restriction on `rdfs:subClassOf` is an edge, and so is an extra `rdf:type`.
+- **Entity**: a declaration (`owl:Class`, `rdfs:Class`, `owl:ObjectProperty`, `owl:DatatypeProperty`, `owl:AnnotationProperty`, `rdf:Property`, `owl:NamedIndividual`) of an IRI that the other side never declares.
+- **`*_changed`**: exactly one removed and one added literal on the same entity, property, and language. Any other combination stays as separate added and removed items.
+
+## Stability and ordering
+
+- `change_id` is the first 32 hex characters of SHA-256 over the entity IRI, change type, property, language, and the full before and after values. The same base and head commits always produce the same IDs, whatever the serialization order or blank-node labels.
+- Items are grouped by entity, then sorted by change type, property, language, and ID. Entities are ordered by display label, which is the English `rdfs:label`, then any `rdfs:label`, then `skos:prefLabel`, then the local name.
+
+## Origin
+
+`origin` and `batch_id` come from the generation ledger (`llm_generated_entities`). They apply only to an `entity_added` item and to the items that depend on it. Every other change reads `human` until Unit 2 extends the ledger to statements on existing entities.
+
+## Errors
+
+| Code | When |
+|---|---|
+| 404 | Unknown project, no history, an unresolvable ref, or no ontology file at a ref. |
+| 409 | The cursor was issued for other commits: a ref moved. Restart from the first page. |
+| 413 | More than 250,000 changed statements. |
+| 422 | Bad parameters, a malformed cursor or one issued for other filters, or an ontology that does not parse. |
+
+## Cost
+
+The server computes each base and head commit pair once and keeps the last eight in memory. It allows two fresh computations per process at a time. On 2026-12-04, on a four-core container, a 55,000-item comparison took 2.0 to 2.4 s to compute, and a filtered page from the cached result took about 45 ms.
