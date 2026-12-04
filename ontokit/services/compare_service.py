@@ -776,8 +776,8 @@ def apply_accepted(base: Graph, head: Graph, accepted: Sequence[CompareItem]) ->
 
     Removals run first, then additions. An addition copies its statement from
     ``head`` (blank-node structures included, with fresh blank nodes), unless
-    the reviewer edited the value, which replaces the proposed literal. An
-    accepted ``entity_removed`` removes every statement about the entity.
+    the reviewer edited the value, which replaces the proposed literal. Entity
+    removal applies to the declaration selected by that change.
     """
     result = Graph()
     for prefix, namespace in base.namespaces():
@@ -788,11 +788,6 @@ def apply_accepted(base: Graph, head: Graph, accepted: Sequence[CompareItem]) ->
     head_index = _index(head)
 
     for item in accepted:
-        if item.change_type == "entity_removed":
-            subject = URIRef(item.entity.iri)
-            for p, o in list(result.predicate_objects(subject)):
-                _remove(result, (subject, p, o))
-            continue
         if item.before is not None:
             for triple in base_index.get(_statement(item, item.before), []):
                 _remove(result, triple)

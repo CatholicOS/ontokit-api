@@ -6,6 +6,7 @@ from dataclasses import replace
 
 import pytest
 from rdflib import Graph
+from rdflib.compare import isomorphic
 
 from ontokit.services.compare_service import (
     ApplyError,
@@ -68,7 +69,7 @@ def test_accepting_a_subset_yields_exactly_that_subset(graphs: tuple[Graph, Grap
     assert _ids(compare_graphs(base, result).items) == _ids(chosen)
 
 
-def test_entity_removal_drops_every_statement_and_owned_blank_nodes() -> None:
+def test_accepting_all_entity_removals_drops_statements_and_owned_blank_nodes() -> None:
     base = _graph(
         PREFIXES
         + ':A a owl:Class ; rdfs:label "A"@en ;'
@@ -77,9 +78,8 @@ def test_entity_removal_drops_every_statement_and_owned_blank_nodes() -> None:
     )
     head = _graph(PREFIXES + ":B a owl:Class .\n")
     items = compare_graphs(base, head).items
-    (removal,) = [i for i in items if i.change_type == "entity_removed"]
-    result = apply_accepted(base, head, [removal])
-    assert canonical_statements(result) == canonical_statements(head)
+    assert sum(i.change_type == "entity_removed" for i in items) == 1
+    assert isomorphic(apply_accepted(base, head, items), head)
 
 
 def test_edited_value_replaces_the_proposal(graphs: tuple[Graph, Graph]) -> None:
@@ -105,3 +105,12 @@ def test_missing_head_statement_is_an_error(graphs: tuple[Graph, Graph]) -> None
     added = next(i for i in items if i.change_type == "label_added")
     with pytest.raises(ApplyError):
         apply_accepted(base, base, [added])
+
+
+def test_removing_a_declaration_preserves_rejected_label_removal() -> None:
+    base = _graph(PREFIXES + ':A a owl:Class ; rdfs:label "Keep me" .')
+    head = _graph(PREFIXES)
+    removal = next(i for i in compare_graphs(base, head).items if i.change_type == "entity_removed")
+
+    expected = _graph(PREFIXES + ':A rdfs:label "Keep me" .')
+    assert isomorphic(apply_accepted(base, head, [removal]), expected)
