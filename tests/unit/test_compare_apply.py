@@ -150,3 +150,10 @@ def test_review_serialization_preserves_absolute_iris_and_is_repeatable() -> Non
     serialized = serialize_deterministic(expected)
     assert isomorphic(_graph(serialized), expected)
     assert serialized == serialize_deterministic(_graph(text))
+
+
+def test_adding_a_second_owner_reuses_the_retained_blank_node() -> None:
+    base = _graph(PREFIXES + ':A :p [ :name "shared" ] .')
+    head = _graph(PREFIXES + ':A :p _:shared . :B :p _:shared . _:shared :name "shared" .')
+    (added,) = compare_graphs(base, head).items
+    assert isomorphic(apply_accepted(base, head, [added]), head)

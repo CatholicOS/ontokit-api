@@ -836,6 +836,32 @@ def _literal(value: ChangeValue) -> RDFLiteral:
     return RDFLiteral(value.value)
 
 
+def _retained_blank_nodes(
+    result: Graph,
+    base_index: dict[_Statement, list[_Carrier]],
+    head_index: dict[_Statement, list[_Carrier]],
+) -> dict[BNode, BNode]:
+    """Match blank roots of unchanged anchors before copying new references."""
+    mapped: dict[BNode, BNode] = {}
+    inverse: dict[BNode, BNode] = {}
+    for statement, base_carriers in base_index.items():
+        if statement.obj.kind != "blank" or len(base_carriers) != 1:
+            continue
+        head_carriers = head_index.get(statement)
+        if head_carriers is None or len(head_carriers) != 1:
+            continue
+        ((s, p, old),) = base_carriers
+        ((_, _, new),) = head_carriers
+        if not isinstance(old, BNode) or not isinstance(new, BNode):
+            continue
+        retained = (s, p, old) in result if p is not None else (old, None, None) in result
+        if not retained:
+            continue
+        if mapped.setdefault(new, old) != old or inverse.setdefault(old, new) != new:
+            raise ApplyError("Cannot apply changes with ambiguous blank-node sharing")
+    return mapped
+
+
 def apply_accepted(base: Graph, head: Graph, accepted: Sequence[CompareItem]) -> Graph:
     """Return a copy of ``base`` with exactly the accepted changes applied.
 
@@ -857,7 +883,8 @@ def apply_accepted(base: Graph, head: Graph, accepted: Sequence[CompareItem]) ->
             for carrier in base_index.get(_statement(item, item.before), []):
                 _remove(result, carrier)
 
-    fresh: dict[BNode, BNode] = {}
+    has_blanks = any(item.after and item.after.kind == "blank" for item in accepted)
+    fresh = _retained_blank_nodes(result, base_index, head_index) if has_blanks else {}
     for item in accepted:
         edited = item.decision.edited_value if item.decision else None
         if edited is not None:
