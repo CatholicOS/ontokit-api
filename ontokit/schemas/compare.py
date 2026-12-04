@@ -235,3 +235,18 @@ class ApplyResponse(BaseModel):
     pull_request_id: str
     already_existed: bool = Field(description="The pull request was reused or refreshed.")
     left_out: ApplyLeftOut
+
+
+class ReviseRequest(_DecisionTarget):
+    change_id: str = Field(min_length=1, max_length=32, pattern=r"^[0-9a-f]+$")
+
+
+class RevisePreviousDecision(BaseModel):
+    change_id: str
+    decision: DecisionValue | None = None
+
+
+class ReviseResponse(BaseModel):
+    head_sha: str
+    change: CompareItem
+    supersedes: RevisePreviousDecision

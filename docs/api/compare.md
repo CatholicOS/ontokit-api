@@ -120,6 +120,26 @@ The server starts from the base commit and applies current `accepted` changes wh
 | 422 | No eligible acceptances, a base that is not a branch, or an ontology stored in a format other than Turtle. When missing dependencies exclude every eligible acceptance, `detail.missing_entity_changes` lists those IDs. |
 | 503 | The review branch could not be created. If opening the pull request fails, the branch is removed and that error is returned. |
 
+## Revise
+
+`POST /api/v1/projects/{project_id}/compare/revise` takes `{base, head, base_sha, head_sha, change_id}`. The caller needs editor access, and `head` must name a branch. The route uses the same model configuration, rate limit, budget reservation, and optional `X-BYO-API-Key` header as suggestion generation.
+
+The model proposes one replacement for an added or changed literal of origin `ai` or `ai_edited`. The replacement keeps the predicate, language tag, and datatype and commits to the draft branch. Its provenance has source `compare_revise`. A revision carries forward the old decision as history and starts the new proposal undecided.
+
+The 200 response is `{head_sha, change, supersedes: {change_id, decision}}`. `head_sha` is the new draft head. `supersedes.decision` is null when the old proposal had no mark. When the previous decision was accepted or rejected, `change.supersedes` also includes its edited value. Reload or invalidate compare data using the new head SHA before further writes.
+
+| Code | When |
+|---|---|
+| 400 | Missing model configuration or invalid provider configuration. |
+| 402 | The project budget or daily spending cap is exhausted. |
+| 403 | The caller cannot revise proposals or use LLM features. |
+| 404 | The change is absent from the comparison. |
+| 409 | A reviewed ref moved. Use the fresh SHAs in the ref conflict response. |
+| 422 | The head is immutable, or `detail.code` is `not_revisable` for a human or structural change. |
+| 429 | The daily role-based rate limit was reached. |
+| 502 | `detail.code` is `model_failed`. The output is unusable, including an existing value or a previously marked proposal ID. The draft and proposal ledger are unchanged. |
+| 503 | Pricing is unavailable or the revision could not be saved. |
+
 ## Draft intake
 
 `POST /api/v1/projects/{project_id}/drafts` takes a multipart upload.

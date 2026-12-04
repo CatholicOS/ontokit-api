@@ -8,11 +8,11 @@ import json
 import logging
 import os
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Annotated, Any
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from pydantic import StringConstraints
 from rdflib import Graph
 from sqlalchemy import select
@@ -41,6 +41,9 @@ from ontokit.schemas.compare import (
     DecisionListResponse,
     DecisionSetRequest,
     DecisionSetResponse,
+    RevisePreviousDecision,
+    ReviseRequest,
+    ReviseResponse,
     StoredDecision,
 )
 from ontokit.schemas.pull_request import PRCreate
@@ -52,8 +55,10 @@ from ontokit.services.compare_decision_service import (
     DecisionIndex,
     DecisionInput,
 )
+from ontokit.services.compare_revise_service import generate_replacement, model_failed, revise_graph
 from ontokit.services.compare_service import (
     ApplyError,
+    ChangeValue,
     CompareFilters,
     CompareResult,
     CompareTooLarge,
@@ -126,6 +131,12 @@ def _resolve(
     return base_sha, head_sha, base_is_branch, head_is_branch
 
 
+def _compare_review_graphs(base: Graph, head: Graph) -> CompareResult:
+    result = compare_graphs(base, head, max_changes=MAX_COMPARE_CHANGES)
+    collect_translation_digests(head, result)
+    return result
+
+
 def _compute(
     git: GitRepositoryService, project_id: UUID, filename: str, base_sha: str, head_sha: str
 ) -> CompareResult:
@@ -136,8 +147,7 @@ def _compute(
     repo = git.get_repository(project_id)
     base_graph = parse_review_graph(repo.read_file(base_sha, filename), filename)
     head_graph = parse_review_graph(repo.read_file(head_sha, filename), filename)
-    result = compare_graphs(base_graph, head_graph, max_changes=MAX_COMPARE_CHANGES)
-    collect_translation_digests(head_graph, result)
+    result = _compare_review_graphs(base_graph, head_graph)
     compare_cache.put(key, result)
     return result
 
@@ -153,6 +163,8 @@ class _Comparison:
     filename: str = ""
     base_is_branch: bool = False
     page_summary: CompareSummaryData | None = None
+    head_is_branch: bool = False
+    role: str | None = None
 
 
 async def _comparison(
@@ -222,6 +234,8 @@ async def _comparison(
         items,
         filename,
         base_is_branch,
+        head_is_branch=head_is_branch,
+        role=role,
     )
 
 
@@ -331,7 +345,7 @@ async def _decision_target(
     db: AsyncSession,
     git: GitRepositoryService,
     user: CurrentUser,
-    request: BulkDecisionRequest | DecisionSetRequest | ApplyRequest,
+    request: BulkDecisionRequest | DecisionSetRequest | ApplyRequest | ReviseRequest,
 ) -> _Comparison:
     comparison = await _comparison(
         project_id, db, git, user, request.base, request.head, require_editor=True
@@ -806,3 +820,156 @@ async def _drop_branch(git: GitRepositoryService, project_id: UUID, branch: str)
         logger.critical(
             "Could not remove review branch %s of project %s", branch, project_id, exc_info=True
         )
+
+
+def _prepare_revision(
+    git: GitRepositoryService,
+    project_id: UUID,
+    comparison: _Comparison,
+    item: CompareItemData,
+    value: ChangeValue,
+) -> tuple[bytes, CompareResult, CompareItemData]:
+    repo = git.get_repository(project_id)
+    filename = comparison.filename
+    base = parse_review_graph(repo.read_file(comparison.base_sha, filename), filename)
+    head = parse_review_graph(repo.read_file(comparison.head_sha, filename), filename)
+    content = revise_graph(base, head, item, value, review_rdf_format(filename))
+    # Compare the serialized graph to ensure the replacement survives a round trip.
+    revised = parse_review_graph(content, filename)
+    result = _compare_review_graphs(base, revised)
+    for candidate in result.items:
+        if (
+            candidate.entity.iri == item.entity.iri
+            and candidate.property == item.property
+            and candidate.change_type == item.change_type
+            and candidate.after == value
+        ):
+            return content, result, candidate
+    raise model_failed()
+
+
+@router.post("/{project_id}/compare/revise", response_model=ReviseResponse)
+async def revise_change(
+    project_id: UUID,
+    request: ReviseRequest,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    git: Annotated[GitRepositoryService, Depends(get_git)],
+    user: RequiredUser,
+    x_byo_api_key: Annotated[str | None, Header(alias="X-BYO-API-Key")] = None,
+) -> ReviseResponse:
+    """Commit one new AI proposal and link the previous decision to it."""
+    comparison = await _decision_target(project_id, db, git, user, request)
+    if not comparison.head_is_branch:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The head must be a branch")
+    item = next((item for item in comparison.items if item.change_id == request.change_id), None)
+    if item is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "The change is absent from this comparison")
+    if (
+        item.origin not in ("ai", "ai_edited")
+        or item.after is None
+        or item.after.kind != "literal"
+        or not item.change_type.endswith(("_added", "_changed"))
+    ):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            {
+                "code": "not_revisable",
+                "message": "Only added or changed AI literals can be revised.",
+            },
+        )
+    value, model = await generate_replacement(
+        db, project_id, user, comparison.role or "", item, x_byo_api_key
+    )
+    try:
+        async with _compute_slots:
+            content, result, candidate = await asyncio.to_thread(
+                _prepare_revision, git, project_id, comparison, item, value
+            )
+    except CompareTooLarge as exc:
+        raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, str(exc)) from exc
+
+    batch_id = uuid4()
+    author_name, author_email = await resolve_commit_author(db, user)
+    decisions = CompareDecisionService(db)
+    async with branch_write_locks(db, project_id, {request.base, request.head}):
+        await _require_current_refs(git, project_id, request.base, request.head, comparison)
+        if await decisions.load(
+            project_id, request.base, request.head, change_ids=[candidate.change_id]
+        ):
+            # A content ID with an older mark cannot identify a new undecided proposal.
+            raise model_failed()
+        commit_sha = None
+        try:
+            commit = await asyncio.to_thread(
+                git.commit_changes,
+                project_id=project_id,
+                ontology_content=content,
+                filename=comparison.filename,
+                message=f"Revise AI proposal {item.change_id}",
+                author_name=author_name,
+                author_email=author_email,
+                branch_name=request.head,
+                expected_head=comparison.head_sha,
+            )
+            commit_sha = commit.hash
+            await StatementOriginService(db).record(
+                project_id=project_id,
+                batch_id=batch_id,
+                branch=request.head,
+                items=[replace(candidate, before=None)],
+                source="compare_revise",
+                user_id=user.id,
+                model=model,
+            )
+            previous = await decisions.supersede(
+                project_id, request.base, request.head, item.change_id, candidate.change_id
+            )
+            response = ReviseResponse(
+                head_sha=commit_sha,
+                change=CompareItem.model_validate(
+                    replace(
+                        candidate,
+                        origin="ai",
+                        batch_id=str(batch_id),
+                        supersedes=previous
+                        if previous and previous.decision != "pending"
+                        else None,
+                    )
+                ),
+                supersedes=RevisePreviousDecision(
+                    change_id=item.change_id,
+                    decision=previous.decision if previous else None,  # type: ignore[arg-type]
+                ),
+            )
+            await db.commit()
+        except BranchHeadMismatchError:
+            # Keep the same fresh-SHA 409 as decision writes.
+            await _require_current_refs(git, project_id, request.base, request.head, comparison)
+            raise HTTPException(status.HTTP_409_CONFLICT, "The compared refs moved.") from None
+        except Exception as exc:
+            try:
+                if commit_sha is not None:
+                    restored = await asyncio.to_thread(
+                        git.restore_branch_head,
+                        project_id,
+                        request.head,
+                        expected_head=commit_sha,
+                        target_head=comparison.head_sha,
+                    )
+                    if not restored:
+                        logger.critical(
+                            "Could not restore the draft head for project %s", project_id
+                        )
+            finally:
+                await db.rollback()
+            logger.error(
+                "Compare revise write failed for project %s (%s)", project_id, type(exc).__name__
+            )
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE, "The draft could not be revised; try again"
+            ) from exc
+
+    compare_cache.put(
+        (str(project_id), comparison.filename, comparison.base_sha, commit_sha), result
+    )
+    return response
