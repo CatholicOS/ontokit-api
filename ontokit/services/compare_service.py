@@ -674,3 +674,139 @@ class CompareCache:
 
 
 compare_cache = CompareCache()
+
+
+# --- apply ----------------------------------------------------------------
+
+
+class ApplyError(ValueError):
+    """An accepted change cannot be applied to the base graph."""
+
+
+_Triple = tuple[Node, Node, Node]
+
+
+def _index(graph: Graph) -> dict[_Statement, list[_Triple]]:
+    """Map each canonical statement to the triples (or axiom roots) that carry it."""
+    canon = _Canonicalizer(graph)
+    index: dict[_Statement, list[_Triple]] = defaultdict(list)
+    referenced: set[BNode] = set()
+    blank_subjects: set[BNode] = set()
+    for s, p, o in graph:
+        if isinstance(o, BNode):
+            referenced.add(o)
+        if isinstance(s, BNode):
+            blank_subjects.add(s)
+            continue
+        index[_Statement(str(s), str(p), canon.value(o))].append((s, p, o))
+    for root in blank_subjects - referenced:
+        text = canon.blank(root)
+        axiom_iri = AXIOM_IRI_PREFIX + hashlib.sha256(text.encode()).hexdigest()[:24]
+        index[_Statement(axiom_iri, "", _Value("blank", text, None, None))].append(
+            (root, RDF.nil, RDF.nil)
+        )
+    return index
+
+
+def _closure(graph: Graph, node: Node) -> list[_Triple]:
+    """Return every triple reachable from ``node`` through blank nodes."""
+    found: list[_Triple] = []
+    pending = [node]
+    seen: set[Node] = set()
+    while pending:
+        current = pending.pop()
+        if not isinstance(current, BNode) or current in seen:
+            continue
+        seen.add(current)
+        for p, o in graph.predicate_objects(current):
+            found.append((current, p, o))
+            pending.append(o)
+    return found
+
+
+def _remove(graph: Graph, triple: _Triple) -> None:
+    s, p, o = triple
+    if p == RDF.nil and o == RDF.nil:  # An anonymous axiom root.
+        for t in _closure(graph, s):
+            graph.remove(t)
+        return
+    graph.remove(triple)
+    if isinstance(o, BNode) and not any(True for _ in graph.subjects(None, o)):
+        for t in _closure(graph, o):
+            graph.remove(t)
+
+
+def _copy(source: Graph, target: Graph, triple: _Triple) -> None:
+    """Copy a statement and its blank-node closure with fresh blank nodes."""
+    fresh: dict[BNode, BNode] = {}
+
+    def mapped(node: Node) -> Node:
+        if isinstance(node, BNode):
+            return fresh.setdefault(node, BNode())
+        return node
+
+    s, p, o = triple
+    if p == RDF.nil and o == RDF.nil:
+        closure = _closure(source, s)
+    else:
+        target.add((mapped(s), p, mapped(o)))
+        closure = _closure(source, o)
+    for cs, cp, co in closure:
+        target.add((mapped(cs), cp, mapped(co)))
+
+
+def _statement(item: CompareItem, value: ChangeValue) -> _Statement:
+    return _Statement(
+        item.entity.iri,
+        item.property,
+        _Value(value.kind, value.value, value.language, value.datatype),
+    )
+
+
+def _literal(value: ChangeValue) -> RDFLiteral:
+    if value.language:
+        return RDFLiteral(value.value, lang=value.language)
+    if value.datatype:
+        return RDFLiteral(value.value, datatype=URIRef(value.datatype))
+    return RDFLiteral(value.value)
+
+
+def apply_accepted(base: Graph, head: Graph, accepted: Sequence[CompareItem]) -> Graph:
+    """Return a copy of ``base`` with exactly the accepted changes applied.
+
+    Removals run first, then additions. An addition copies its statement from
+    ``head`` (blank-node structures included, with fresh blank nodes), unless
+    the reviewer edited the value, which replaces the proposed literal. An
+    accepted ``entity_removed`` removes every statement about the entity.
+    """
+    result = Graph()
+    for prefix, namespace in base.namespaces():
+        result.bind(prefix, namespace, override=True)
+    for triple in base:
+        result.add(triple)
+    base_index = _index(base)
+    head_index = _index(head)
+
+    for item in accepted:
+        if item.change_type == "entity_removed":
+            subject = URIRef(item.entity.iri)
+            for p, o in list(result.predicate_objects(subject)):
+                _remove(result, (subject, p, o))
+            continue
+        if item.before is not None:
+            for triple in base_index.get(_statement(item, item.before), []):
+                _remove(result, triple)
+
+    for item in accepted:
+        edited = item.decision.edited_value if item.decision else None
+        if edited is not None:
+            subject, predicate = URIRef(item.entity.iri), URIRef(item.property)
+            result.add((subject, predicate, _literal(edited)))
+            continue
+        if item.after is None:
+            continue
+        carriers = head_index.get(_statement(item, item.after))
+        if not carriers:
+            raise ApplyError(f"Change {item.change_id} is not in the head graph")
+        _copy(head, result, carriers[0])
+    return result

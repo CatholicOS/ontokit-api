@@ -19,7 +19,8 @@ from sqlalchemy import delete, func, select
 from ontokit import main
 from ontokit.api.routes import compare, drafts
 from ontokit.core.auth import CurrentUser, get_current_user, get_current_user_optional
-from ontokit.core.database import async_session_maker
+from ontokit.core.config import settings
+from ontokit.core.database import async_session_maker, engine
 from ontokit.git.bare_repository import BareGitRepositoryService
 from ontokit.models.ai_proposed_statement import AIProposedStatement
 from ontokit.models.project import Project, ProjectMember
@@ -48,8 +49,10 @@ ENRICHED = b"""@prefix : <http://example.org/onto#> .
 
 
 @pytest_asyncio.fixture
-async def project_id(tmp_path: Path) -> AsyncIterator[UUID]:
+async def project_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[UUID]:
     pid = uuid4()
+    # Services that build their own Git service (pull requests) read this path.
+    monkeypatch.setattr(settings, "git_repos_base_path", str(tmp_path))
     git = BareGitRepositoryService(base_path=str(tmp_path))
     git.initialize_repository(
         project_id=pid,
@@ -80,6 +83,8 @@ async def project_id(tmp_path: Path) -> AsyncIterator[UUID]:
         async with async_session_maker() as db:
             await db.execute(delete(Project).where(Project.id == pid))
             await db.commit()
+        # Pooled connections belong to this test's event loop.
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -111,3 +116,61 @@ async def test_draft_changes_read_as_ai_in_compare(project_id: UUID) -> None:
         )
     # Six single-sided changes plus both sides of the comment change.
     assert stored == draft["statements_recorded"] == 8
+
+
+@pytest.mark.asyncio
+async def test_review_applies_only_accepted_changes_as_a_pull_request(project_id: UUID) -> None:
+    from ontokit.models.pull_request import PullRequest
+
+    transport = httpx.ASGITransport(app=main.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        draft = (
+            await client.post(
+                f"/api/v1/projects/{project_id}/drafts",
+                files={"file": ("enriched.ttl", ENRICHED)},
+                data={"name": "es"},
+            )
+        ).json()
+        listing = (await client.get(draft["compare_url"])).json()
+        target = {
+            "base": "main",
+            "head": draft["branch"],
+            "base_sha": listing["base_sha"],
+            "head_sha": listing["head_sha"],
+        }
+        spanish = await client.post(
+            f"/api/v1/projects/{project_id}/compare/decisions/bulk",
+            json={**target, "filters": {"language": ["es"]}, "decision": "accepted"},
+        )
+        assert spanish.json() == {"updated": 2}
+        lease = [i for i in listing["items"] if i["entity"]["label"] == "Lease"]
+        rejected = await client.put(
+            f"/api/v1/projects/{project_id}/compare/decisions",
+            json={
+                **target,
+                "decisions": [{"change_id": i["change_id"], "decision": "rejected"} for i in lease],
+            },
+        )
+        assert rejected.status_code == 200, rejected.text
+
+        applied = await client.post(f"/api/v1/projects/{project_id}/compare/apply", json=target)
+        assert applied.status_code == 201, applied.text
+        result = applied.json()
+        review = (
+            await client.get(
+                f"/api/v1/projects/{project_id}/compare",
+                params={"base": "main", "head": result["branch"]},
+            )
+        ).json()
+
+    assert result["applied"] == 2
+    assert sorted(i["after"]["value"] for i in review["items"]) == ["Contrato", "Parte"]
+    async with async_session_maker() as db:
+        pull_request = await db.scalar(
+            select(PullRequest).where(
+                PullRequest.project_id == project_id,
+                PullRequest.pr_number == result["pull_request_number"],
+            )
+        )
+    assert pull_request is not None
+    assert (pull_request.source_branch, pull_request.target_branch) == (result["branch"], "main")

@@ -1,0 +1,107 @@
+"""Tests for applying accepted compare changes to the base graph."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+from rdflib import Graph
+
+from ontokit.services.compare_service import (
+    ApplyError,
+    ChangeValue,
+    CompareItem,
+    DecisionMark,
+    apply_accepted,
+    canonical_statements,
+    compare_graphs,
+)
+from tests.unit.test_compare_service import BASE, HEAD, PREFIXES
+
+
+def _graph(text: str) -> Graph:
+    graph = Graph()
+    graph.parse(data=text, format="turtle")
+    return graph
+
+
+@pytest.fixture
+def graphs() -> tuple[Graph, Graph]:
+    head = HEAD.replace(
+        "owl:someValuesFrom :Party ] .",
+        "owl:allValuesFrom :Party ] .\n:Party rdfs:subClassOf [ owl:unionOf ( :Document :Agreement ) ] .",
+    )
+    return _graph(BASE), _graph(head)
+
+
+def _ids(items: list[CompareItem]) -> set[str]:
+    return {item.change_id for item in items}
+
+
+def test_accepting_everything_reproduces_the_head(graphs: tuple[Graph, Graph]) -> None:
+    base, head = graphs
+    items = compare_graphs(base, head).items
+    kinds = {(i.before or i.after).kind for i in items}  # type: ignore[union-attr]
+    assert kinds == {"literal", "iri", "blank"}
+    result = apply_accepted(base, head, items)
+    assert canonical_statements(result) == canonical_statements(head)
+
+
+def test_accepting_nothing_keeps_the_base(graphs: tuple[Graph, Graph]) -> None:
+    base, head = graphs
+    assert canonical_statements(apply_accepted(base, head, [])) == canonical_statements(base)
+
+
+def test_accepting_a_subset_yields_exactly_that_subset(graphs: tuple[Graph, Graph]) -> None:
+    base, head = graphs
+    items = compare_graphs(base, head).items
+    chosen = [
+        i
+        for i in items
+        if i.change_type in {"label_added", "definition_changed", "axiom_added", "edge_removed"}
+        or i.change_type == "edge_added"
+        and i.after is not None
+        and i.after.kind == "blank"
+    ]
+    assert len({i.change_type for i in chosen}) == 5
+    result = apply_accepted(base, head, chosen)
+    assert _ids(compare_graphs(base, result).items) == _ids(chosen)
+
+
+def test_entity_removal_drops_every_statement_and_owned_blank_nodes() -> None:
+    base = _graph(
+        PREFIXES
+        + ':A a owl:Class ; rdfs:label "A"@en ;'
+        + " rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ] .\n"
+        + ":B a owl:Class .\n"
+    )
+    head = _graph(PREFIXES + ":B a owl:Class .\n")
+    items = compare_graphs(base, head).items
+    (removal,) = [i for i in items if i.change_type == "entity_removed"]
+    result = apply_accepted(base, head, [removal])
+    assert canonical_statements(result) == canonical_statements(head)
+
+
+def test_edited_value_replaces_the_proposal(graphs: tuple[Graph, Graph]) -> None:
+    base, head = graphs
+    items = compare_graphs(base, head).items
+    (changed,) = [i for i in items if i.change_type == "definition_changed"]
+    edited = replace(
+        changed,
+        decision=DecisionMark(
+            "accepted", edited_value=ChangeValue("literal", "An enforceable agreement.", "en")
+        ),
+    )
+    result = apply_accepted(base, head, [edited])
+    (after,) = compare_graphs(base, result).items
+    assert after.change_type == "definition_changed"
+    assert after.after is not None and after.after.value == "An enforceable agreement."
+    assert after.after.language == "en"
+
+
+def test_missing_head_statement_is_an_error(graphs: tuple[Graph, Graph]) -> None:
+    base, head = graphs
+    items = compare_graphs(base, head).items
+    added = next(i for i in items if i.change_type == "label_added")
+    with pytest.raises(ApplyError):
+        apply_accepted(base, base, [added])

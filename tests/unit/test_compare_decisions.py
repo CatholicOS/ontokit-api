@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -313,3 +314,155 @@ def test_migration_matches_the_model_and_downgrades() -> None:
     module.op = fake_op = MagicMock()
     module.downgrade()
     fake_op.drop_table.assert_called_once_with("compare_decisions")
+
+
+APPLY = f"{COMPARE}/apply"
+
+
+@asynccontextmanager
+async def _no_lock(*_args: object) -> AsyncIterator[None]:
+    yield
+
+
+@pytest.fixture
+def pull_requests() -> Iterator[AsyncMock]:
+    create = AsyncMock(return_value=MagicMock(pr_number=12, id=UUID(int=7)))
+    with (
+        patch("ontokit.api.routes.compare.get_pull_request_service") as factory,
+        patch("ontokit.api.routes.compare.branch_write_lock", _no_lock),
+    ):
+        factory.return_value.create_pull_request = create
+        yield create
+
+
+def _decide(client: TestClient, listing: dict, decisions: list[dict]) -> None:  # type: ignore[type-arg]
+    response = client.put(DECISIONS, json={**_target(listing), "decisions": decisions})
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.usefixtures("project", "store")
+class TestApplyRoute:
+    def test_pull_request_holds_only_accepted_changes(
+        self,
+        authed_client: tuple[TestClient, AsyncMock],
+        git: BareGitRepositoryService,
+        pull_requests: AsyncMock,
+    ) -> None:
+        client, _ = authed_client
+        listing = _listing(client)
+        spanish, french = _item(listing, "es"), _item(listing, "fr")
+        edge = next(i for i in listing["items"] if i["change_type"] == "edge_added")
+        _decide(
+            client,
+            listing,
+            [
+                {"change_id": spanish["change_id"], "decision": "accepted"},
+                {
+                    "change_id": french["change_id"],
+                    "decision": "accepted",
+                    "edited_value": "Contrat juridique",
+                },
+                {"change_id": edge["change_id"], "decision": "rejected"},
+            ],
+        )
+
+        response = client.post(APPLY, json=_target(listing))
+        assert response.status_code == 201, response.text
+        data = response.json()
+        assert data["applied"] == 2
+        assert data["pull_request_number"] == 12
+        assert data["branch"].startswith("review/draft-")
+
+        created = pull_requests.await_args.args[1]
+        assert (created.source_branch, created.target_branch) == (data["branch"], "main")
+        assert "2 accepted changes" in created.description
+
+        compare_cache.clear()
+        review = client.get(COMPARE, params={"base": "main", "head": data["branch"]}).json()
+        values = sorted((i["language"], i["after"]["value"]) for i in review["items"])
+        assert values == [("es", "Contrato"), ("fr", "Contrat juridique")]
+        repo = git.get_repository(PROJECT_ID)
+        assert repo.get_branch_commit_hash(data["branch"]) == data["commit_sha"]
+
+    def test_nothing_accepted(
+        self,
+        authed_client: tuple[TestClient, AsyncMock],
+        git: BareGitRepositoryService,
+        pull_requests: AsyncMock,
+    ) -> None:
+        client, _ = authed_client
+        listing = _listing(client)
+        assert client.post(APPLY, json=_target(listing)).status_code == 422
+        pull_requests.assert_not_awaited()
+        assert [b.name for b in git.list_branches(PROJECT_ID)] == ["draft", "main"]
+
+    def test_moved_head_is_refused(
+        self,
+        authed_client: tuple[TestClient, AsyncMock],
+        git: BareGitRepositoryService,
+        pull_requests: AsyncMock,
+    ) -> None:
+        client, _ = authed_client
+        listing = _listing(client)
+        _decide(
+            client,
+            listing,
+            [{"change_id": _item(listing, "es")["change_id"], "decision": "accepted"}],
+        )
+        git.commit_changes(
+            project_id=PROJECT_ID,
+            ontology_content=DRAFT + b':Party rdfs:comment "late" .\n',
+            filename="ontology.ttl",
+            message="Head moves",
+            branch_name="draft",
+        )
+        assert client.post(APPLY, json=_target(listing)).status_code == 409
+        pull_requests.assert_not_awaited()
+
+    def test_pull_request_failure_removes_the_branch(
+        self,
+        authed_client: tuple[TestClient, AsyncMock],
+        git: BareGitRepositoryService,
+        pull_requests: AsyncMock,
+    ) -> None:
+        from fastapi import HTTPException
+
+        pull_requests.side_effect = HTTPException(status_code=403, detail="no")
+        client, _ = authed_client
+        listing = _listing(client)
+        _decide(
+            client,
+            listing,
+            [{"change_id": _item(listing, "es")["change_id"], "decision": "accepted"}],
+        )
+        assert client.post(APPLY, json=_target(listing)).status_code == 403
+        assert [b.name for b in git.list_branches(PROJECT_ID)] == ["draft", "main"]
+
+
+NEW_ENTITY_DRAFT = ORIGINAL + b':Lease a owl:Class ; rdfs:label "Lease"@en .\n'
+
+
+@pytest.mark.usefixtures("project", "store")
+def test_dependent_change_needs_its_entity(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+    pull_requests: AsyncMock,
+) -> None:
+    git.create_branch(PROJECT_ID, "lease", "main")
+    git.commit_changes(
+        project_id=PROJECT_ID,
+        ontology_content=NEW_ENTITY_DRAFT,
+        filename="ontology.ttl",
+        message="New entity",
+        branch_name="lease",
+    )
+    client, _ = authed_client
+    listing = client.get(COMPARE, params={"base": "main", "head": "lease"}).json()
+    label = next(i for i in listing["items"] if i["change_type"] == "label_added")
+    target = {**_target(listing), "head": "lease"}
+    body = {**target, "decisions": [{"change_id": label["change_id"], "decision": "accepted"}]}
+    assert client.put(DECISIONS, json=body).status_code == 200
+    response = client.post(APPLY, json=target)
+    assert response.status_code == 422
+    assert response.json()["detail"]["missing_entity_changes"] == [label["depends_on"]]
+    pull_requests.assert_not_awaited()

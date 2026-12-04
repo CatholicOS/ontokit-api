@@ -105,6 +105,19 @@ Both writes need editor or above. `base_sha` and `head_sha` are the commits the 
 
 With a `decision` filter, offset cursors can skip or repeat items when marks change between pages. Reload from the first page after deciding.
 
+## Apply accepted changes
+
+`POST /api/v1/projects/{project_id}/compare/apply` takes `{base, head, base_sha, head_sha, title?, description?}` and returns 201 with `{branch, commit_sha, applied, pull_request_number, pull_request_id}`.
+
+The server starts from the base commit and applies every `accepted` change, removals first and then additions. An addition copies its statement from the head, with blank-node structures included, or uses the reviewer's edited value. An accepted `entity_removed` removes every statement about the entity. The server serializes the result deterministically, commits it to `review/<head>-<8 hex>` from the base commit, and opens a pull request into `base` through the normal pull request service. Merge, locks, and change history follow the existing path. Rejected, pending, and undecided changes stay out.
+
+| Code | When |
+|---|---|
+| 403 | The caller is below editor. |
+| 409 | `base` or `head` moved since `base_sha` and `head_sha`, or an accepted change no longer matches the head. |
+| 422 | No accepted changes; `base` is not a branch; the project is not stored as Turtle; or an accepted change depends on an `entity_added` that is not accepted (`detail.missing_entity_changes` lists those IDs). |
+| 503 | The review branch could not be created. If opening the pull request fails, the branch is removed and that error is returned. |
+
 ## Draft intake
 
 `POST /api/v1/projects/{project_id}/drafts` takes a multipart upload.

@@ -178,3 +178,20 @@ class DecisionListResponse(BaseModel):
 
 
 CompareItem.model_rebuild()
+
+
+class ApplyRequest(BaseModel):
+    base: str = Field(min_length=1, max_length=255, pattern=r"^[^\x00]+$")
+    head: str = Field(min_length=1, max_length=255, pattern=r"^[^\x00]+$")
+    base_sha: str = Field(min_length=7, max_length=64, pattern=r"^[0-9a-f]+$")
+    head_sha: str = Field(min_length=7, max_length=64, pattern=r"^[0-9a-f]+$")
+    title: str | None = Field(default=None, min_length=1, max_length=500)
+    description: str | None = Field(default=None, max_length=20_000)
+
+
+class ApplyResponse(BaseModel):
+    branch: str
+    commit_sha: str
+    applied: int = Field(description="Accepted changes in the pull request.")
+    pull_request_number: int
+    pull_request_id: str

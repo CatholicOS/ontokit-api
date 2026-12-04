@@ -7,7 +7,7 @@ import logging
 import os
 from dataclasses import dataclass
 from typing import Annotated, Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import StringConstraints
@@ -16,8 +16,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontokit.core.auth import CurrentUser, OptionalUser, RequiredUser
 from ontokit.core.database import get_db
-from ontokit.git import GitRepositoryService, get_git_service
+from ontokit.git import GitRepositoryService, get_git_service, serialize_deterministic
 from ontokit.schemas.compare import (
+    ApplyRequest,
+    ApplyResponse,
     BulkDecisionRequest,
     CompareChangeType,
     CompareItem,
@@ -31,17 +33,22 @@ from ontokit.schemas.compare import (
     DecisionSetResponse,
     StoredDecision,
 )
+from ontokit.schemas.pull_request import PRCreate
+from ontokit.services.branch_lock import branch_write_lock
+from ontokit.services.commit_identity import resolve_commit_author
 from ontokit.services.compare_decision_service import (
     CompareDecisionService,
     DecisionError,
     DecisionInput,
 )
 from ontokit.services.compare_service import (
+    ApplyError,
     CompareFilters,
     CompareResult,
     CompareTooLarge,
     InvalidCompareCursor,
     StaleCompareCursor,
+    apply_accepted,
     compare_cache,
     compare_graphs,
     page_items,
@@ -51,6 +58,7 @@ from ontokit.services.compare_service import (
 )
 from ontokit.services.ontology import FORMAT_MAP
 from ontokit.services.project_service import get_project_service
+from ontokit.services.pull_request_service import get_pull_request_service
 from ontokit.services.statement_origin_service import StatementOriginService
 
 logger = logging.getLogger(__name__)
@@ -117,6 +125,8 @@ class _Comparison:
     head_sha: str
     items: list[CompareItemData]
     role: str | None
+    filename: str = ""
+    base_is_branch: bool = False
 
 
 async def _comparison(
@@ -160,7 +170,17 @@ async def _comparison(
     items = await StatementOriginService(db).tag(
         project_id, result, head_branch=head if head_is_branch else None
     )
-    return _Comparison(base_sha, head_sha, items, getattr(project, "user_role", None))
+    base_is_branch = await asyncio.to_thread(
+        lambda: f"refs/heads/{base}" in git.get_repository(project_id).repo.references
+    )
+    return _Comparison(
+        base_sha,
+        head_sha,
+        items,
+        getattr(project, "user_role", None),
+        filename,
+        base_is_branch,
+    )
 
 
 def _value(value: Any) -> CompareValue | None:
@@ -234,7 +254,7 @@ async def _decision_target(
     db: AsyncSession,
     git: GitRepositoryService,
     user: CurrentUser,
-    request: BulkDecisionRequest | DecisionSetRequest,
+    request: BulkDecisionRequest | DecisionSetRequest | ApplyRequest,
 ) -> _Comparison:
     comparison = await _comparison(project_id, db, git, user, request.base, request.head)
     if comparison.role not in _EDITOR_ROLES:
@@ -363,3 +383,141 @@ async def list_decisions(
             for mark in sorted(marks, key=lambda m: m.change_id)
         ],
     )
+
+
+def _slug(ref: str) -> str:
+    slug = "".join(ch if ch.isalnum() else "-" for ch in ref.lower()).strip("-")
+    return "-".join(part for part in slug.split("-") if part)[:40] or "head"
+
+
+def _build_review(
+    git: GitRepositoryService,
+    project_id: UUID,
+    comparison: _Comparison,
+    accepted: list[CompareItemData],
+) -> bytes:
+    """Parse both commits and return the base with the accepted changes, serialized."""
+    repo = git.get_repository(project_id)
+    filename = comparison.filename
+    base_graph = _parse(repo.read_file(comparison.base_sha, filename), filename)
+    head_graph = _parse(repo.read_file(comparison.head_sha, filename), filename)
+    return serialize_deterministic(apply_accepted(base_graph, head_graph, accepted)).encode()
+
+
+@router.post(
+    "/{project_id}/compare/apply",
+    response_model=ApplyResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def apply_accepted_changes(
+    project_id: UUID,
+    request: ApplyRequest,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    git: Annotated[GitRepositoryService, Depends(get_git)],
+    user: RequiredUser,
+) -> ApplyResponse:
+    """Open a pull request into ``base`` that holds only the accepted changes.
+
+    The base commit gets every accepted change (with the reviewer's edits) and
+    nothing else, is committed to a new ``review/`` branch, and goes through
+    the normal pull request and merge path. Rejected, pending, and undecided
+    changes stay out. Every accepted change that needs a new entity must have
+    that entity's ``entity_added`` accepted too.
+    """
+    comparison = await _decision_target(project_id, db, git, user, request)
+    if not comparison.base_is_branch:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "The base must be a branch to open a pull request",
+        )
+    if FORMAT_MAP.get(os.path.splitext(comparison.filename)[1].lower()) != "turtle":
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "Applying changes needs a project whose ontology is stored as Turtle",
+        )
+    marks = await CompareDecisionService(db).load(project_id, request.base, request.head)
+    items = CompareDecisionService.apply(comparison.items, marks, comparison.head_sha)
+    accepted = [i for i in items if i.decision and i.decision.decision == "accepted"]
+    if not accepted:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "No changes are accepted")
+    accepted_ids = {item.change_id for item in accepted}
+    missing = sorted(
+        {i.depends_on for i in accepted if i.depends_on and i.depends_on not in accepted_ids}
+    )
+    if missing:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            {
+                "message": "Accept the new entities these changes need, or reject the changes.",
+                "missing_entity_changes": missing,
+            },
+        )
+
+    try:
+        content = await asyncio.to_thread(_build_review, git, project_id, comparison, accepted)
+    except ApplyError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+
+    branch = f"review/{_slug(request.head)}-{uuid4().hex[:8]}"
+    count = len(accepted)
+    author_name, author_email = await resolve_commit_author(db, user)
+    async with branch_write_lock(db, project_id, branch):
+        try:
+            await asyncio.to_thread(git.create_branch, project_id, branch, comparison.base_sha)
+            commit = await asyncio.to_thread(
+                lambda: git.commit_changes(
+                    project_id=project_id,
+                    ontology_content=content,
+                    filename=comparison.filename,
+                    message=f"Apply {count} accepted changes from {request.head}",
+                    author_name=author_name,
+                    author_email=author_email,
+                    branch_name=branch,
+                )
+            )
+            # Release the branch's advisory lock before the pull request locks both branches.
+            await db.commit()
+        except Exception as exc:
+            await db.rollback()
+            await _drop_branch(git, project_id, branch)
+            logger.exception("Applying accepted changes failed for project %s", project_id)
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE, "The review branch could not be created"
+            ) from exc
+
+    description = request.description or (
+        f"Applies {count} accepted changes from `{request.head}` "
+        f"(reviewed at {comparison.head_sha[:12]}) to `{request.base}`."
+    )
+    try:
+        pull_request = await get_pull_request_service(db).create_pull_request(
+            project_id,
+            PRCreate(
+                title=request.title or f"Accepted changes from {request.head}",
+                description=description,
+                source_branch=branch,
+                target_branch=request.base,
+            ),
+            user,
+        )
+    except Exception:
+        await db.rollback()
+        await _drop_branch(git, project_id, branch)
+        raise
+
+    return ApplyResponse(
+        branch=branch,
+        commit_sha=commit.hash,
+        applied=count,
+        pull_request_number=pull_request.pr_number,
+        pull_request_id=str(pull_request.id),
+    )
+
+
+async def _drop_branch(git: GitRepositoryService, project_id: UUID, branch: str) -> None:
+    try:
+        await asyncio.to_thread(git.delete_branch, project_id, branch, True)
+    except Exception:
+        logger.critical(
+            "Could not remove review branch %s of project %s", branch, project_id, exc_info=True
+        )
