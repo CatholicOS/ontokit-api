@@ -9,13 +9,14 @@ from dataclasses import dataclass
 from typing import Annotated, Any
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import StringConstraints
 from rdflib import Graph
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontokit.core.auth import CurrentUser, OptionalUser, RequiredUser
 from ontokit.core.database import get_db
+from ontokit.core.limits import MAX_TURTLE_PAYLOAD_BYTES
 from ontokit.git import GitRepositoryService, get_git_service, serialize_deterministic
 from ontokit.schemas.compare import (
     ApplyRequest,
@@ -77,6 +78,8 @@ _MAX_FILTER_VALUES = 50
 MAX_COMPARE_CHANGES = 250_000
 # Page size cap: the response cap for one call.
 MAX_COMPARE_PAGE = 500
+MAX_REVIEW_SOURCE_BYTES = MAX_TURTLE_PAYLOAD_BYTES
+MAX_COMPARE_RESPONSE_BYTES = 8 * 1024 * 1024
 # Parsing two ontologies is CPU-heavy; bound concurrent fresh computations per process.
 _compute_slots = asyncio.Semaphore(2)
 
@@ -94,6 +97,8 @@ def review_rdf_format(filename: str) -> str:
 
 
 def parse_review_graph(content: bytes, filename: str) -> Graph:
+    if len(content) > MAX_REVIEW_SOURCE_BYTES:
+        raise CompareTooLarge("The RDF source file exceeds the 50 MiB review limit.")
     return Graph().parse(data=content, format=review_rdf_format(filename))
 
 
@@ -213,13 +218,13 @@ async def compare_refs(
     decision: Annotated[list[DecisionFilter] | None, Query(max_length=4)] = None,
     limit: int = Query(default=100, ge=1, le=MAX_COMPARE_PAGE),
     cursor: str | None = Query(default=None, max_length=512),
-) -> CompareResponse:
+) -> Response:
     """List every entity-level change from ``base`` to ``head``, grouped by entity.
 
     The summary counts the whole comparison; ``total`` counts the filtered items.
     Each item carries the reviewer's mark for this base and head, if any.
-    A cursor is bound to the commits it was issued for: if either ref moves,
-    the next page answers 409 and the client restarts from the first page.
+    A cursor is bound to the commits and filters it was issued for. A moved
+    ref or a changed origin or decision filter result requires a fresh page.
     """
     comparison = await _comparison(project_id, db, git, user, base, head)
     marks = await CompareDecisionService(db).load(project_id, base, head)
@@ -248,7 +253,7 @@ async def compare_refs(
     except InvalidCompareCursor as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
 
-    return CompareResponse(
+    response = CompareResponse(
         base=base,
         head=head,
         base_sha=comparison.base_sha,
@@ -258,6 +263,13 @@ async def compare_refs(
         items=[CompareItem.model_validate(item) for item in page.items],
         next_cursor=page.next_cursor,
     )
+    content = response.model_dump_json().encode()
+    if len(content) > MAX_COMPARE_RESPONSE_BYTES:
+        raise HTTPException(
+            status.HTTP_413_CONTENT_TOO_LARGE,
+            "The compare response exceeds 8 MiB. Request a smaller page or narrower filters.",
+        )
+    return Response(content=content, media_type="application/json")
 
 
 async def _decision_target(

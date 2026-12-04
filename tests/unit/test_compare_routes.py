@@ -245,3 +245,26 @@ def test_compare_refuses_a_context_capable_format() -> None:
 
     with pytest.raises(ValueError, match="Unsupported file format"):
         parse_review_graph(b'{"@id":"urn:contract","urn:label":"Contract"}', "ontology.jsonld")
+
+
+def test_compare_rejects_oversized_source_before_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ontokit.api.routes import compare
+
+    monkeypatch.setattr(compare, "MAX_REVIEW_SOURCE_BYTES", 8, raising=False)
+    with pytest.raises(compare.CompareTooLarge, match="source file"):
+        compare.parse_review_graph(b"not valid RDF", "ontology.ttl")
+
+
+@pytest.mark.usefixtures("project_service")
+def test_compare_rejects_a_page_that_exceeds_the_byte_ceiling(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,  # noqa: ARG001
+    origins: AsyncMock,  # noqa: ARG001
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ontokit.api.routes import compare
+
+    monkeypatch.setattr(compare, "MAX_COMPARE_RESPONSE_BYTES", 64, raising=False)
+    client, _ = authed_client
+    response = client.get(URL, params={"base": "main", "head": "draft", "limit": 1})
+    assert response.status_code == 413

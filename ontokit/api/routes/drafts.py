@@ -100,10 +100,11 @@ def _prepare(
     repo = git.get_repository(project_id)
     base_sha = repo.get_branch_commit_hash(base_branch)
     draft = _parse_upload(upload, upload_name)
-    normalized = serialize_deterministic(draft).encode()
-    base_graph = Graph()
-    base_graph.parse(data=repo.read_file(base_sha, filename), format="turtle")
+    base_graph = parse_review_graph(repo.read_file(base_sha, filename), filename)
     result = compare_graphs(base_graph, draft, max_changes=MAX_COMPARE_CHANGES)
+    normalized = serialize_deterministic(draft).encode()
+    if len(normalized) > MAX_DRAFT_FILE_SIZE:
+        raise CompareTooLarge("The normalized draft exceeds the 50 MiB file limit.")
     collect_translation_digests(draft, result)
     return base_sha, normalized, result
 
