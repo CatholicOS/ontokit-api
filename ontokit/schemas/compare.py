@@ -63,6 +63,7 @@ class CompareItem(BaseModel):
         default=None,
         description="change_id of the entity_added item this change needs, if any.",
     )
+    decision: CompareDecisionMark | None = None
 
 
 class CompareSummary(BaseModel):
@@ -73,6 +74,7 @@ class CompareSummary(BaseModel):
     by_origin: dict[str, int]
     entities_changed: int
     total_changes: int
+    by_decision: dict[str, int] = Field(default_factory=dict)
 
 
 class CompareResponse(BaseModel):
@@ -95,3 +97,84 @@ class DraftIntakeResponse(BaseModel):
     changes: int = Field(description="Compare items between base and the draft.")
     statements_recorded: int
     compare_url: str
+
+
+DecisionValue = Literal["accepted", "rejected", "pending"]
+DecisionFilter = Literal["accepted", "rejected", "pending", "undecided"]
+
+
+class CompareDecisionMark(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    decision: DecisionValue
+    edited_value: CompareValue | None = None
+    comment: str | None = None
+    user_id: str | None = None
+    updated_at: str | None = None
+    stale: bool = Field(
+        default=False, description="The mark was made against an older head commit."
+    )
+
+
+class DecisionEntry(BaseModel):
+    change_id: str = Field(min_length=1, max_length=32, pattern=r"^[0-9a-f]+$")
+    decision: DecisionValue
+    edited_value: str | None = Field(
+        default=None,
+        max_length=10_000,
+        description="Replacement text for a literal change; implies acceptance.",
+    )
+    comment: str | None = Field(default=None, max_length=4_000)
+
+
+class _DecisionTarget(BaseModel):
+    base: str = Field(min_length=1, max_length=255, pattern=r"^[^\x00]+$")
+    head: str = Field(min_length=1, max_length=255, pattern=r"^[^\x00]+$")
+    base_sha: str = Field(min_length=7, max_length=64, pattern=r"^[0-9a-f]+$")
+    head_sha: str = Field(min_length=7, max_length=64, pattern=r"^[0-9a-f]+$")
+
+
+class DecisionSetRequest(_DecisionTarget):
+    decisions: list[DecisionEntry] = Field(min_length=1, max_length=500)
+
+
+class CompareFilterSet(BaseModel):
+    change_type: list[CompareChangeType] = Field(default_factory=list, max_length=50)
+    language: list[str] = Field(default_factory=list, max_length=50)
+    origin: list[CompareOrigin] = Field(default_factory=list, max_length=3)
+    entity_type: list[str] = Field(default_factory=list, max_length=50)
+    decision: list[DecisionFilter] = Field(default_factory=list, max_length=4)
+
+
+class BulkDecisionRequest(_DecisionTarget):
+    filters: CompareFilterSet
+    decision: DecisionValue
+    comment: str | None = Field(default=None, max_length=4_000)
+
+
+class DecisionSetResponse(BaseModel):
+    updated: int
+
+
+class StoredDecision(BaseModel):
+    change_id: str
+    decision: DecisionValue
+    edited_value: CompareValue | None = None
+    comment: str | None = None
+    user_id: str
+    updated_at: str | None = None
+    base_sha: str
+    head_sha: str
+    stale: bool
+    orphaned: bool = Field(description="The change no longer exists between base and head.")
+
+
+class DecisionListResponse(BaseModel):
+    base: str
+    head: str
+    base_sha: str
+    head_sha: str
+    items: list[StoredDecision]
+
+
+CompareItem.model_rebuild()

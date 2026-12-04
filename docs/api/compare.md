@@ -90,6 +90,21 @@ Each item's `origin` and `batch_id` come from three ledgers, checked in order:
 
 Every other change reads `human`. The retention job purges statement proposals on the same schedule as generated entities (`LLM_GENERATED_ENTITY_RETENTION_DAYS`, default 365).
 
+## Decisions
+
+Reviewer marks key on the project, `base`, `head` (as the client names them, usually branch names), and `change_id`. They survive sessions and new commits on the head.
+
+- **`GET /compare`** adds `decision` to each item: `{decision, edited_value, comment, user_id, updated_at, stale}`, or null. It adds `summary.by_decision`, which counts `accepted`, `rejected`, `pending`, and `undecided`, and a repeatable `decision` filter over the same four values. A mark's `stale` is true when it was made against an older head commit.
+- **`PUT /compare/decisions`** takes `{base, head, base_sha, head_sha, decisions: [{change_id, decision, edited_value?, comment?}]}`, at most 500 entries.
+  - `decision` is `accepted`, `rejected`, or `pending` (reset).
+  - `edited_value` is replacement text for a label, definition, or annotation that is `_added` or `_changed`. It keeps the change's language and datatype and requires `accepted`.
+- **`POST /compare/decisions/bulk`** takes `{base, head, base_sha, head_sha, filters: {change_type, language, origin, entity_type, decision}, decision, comment?}` and marks every matching change. It returns `{updated}`.
+- **`GET /compare/decisions?base=&head=`** lists every stored mark with `stale` and `orphaned`. A mark is orphaned when its change no longer exists between base and head.
+
+Both writes need editor or above. `base_sha` and `head_sha` are the commits the reviewer saw. If either ref has moved, the server stores nothing and answers 409 with the current SHAs. An unknown `change_id`, or an edit on a change that cannot take one, answers 422, and nothing in that request is stored.
+
+With a `decision` filter, offset cursors can skip or repeat items when marks change between pages. Reload from the first page after deciding.
+
 ## Draft intake
 
 `POST /api/v1/projects/{project_id}/drafts` takes a multipart upload.

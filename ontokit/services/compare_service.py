@@ -151,6 +151,22 @@ class CompareEntity:
     label: str
 
 
+@dataclass(frozen=True, slots=True)
+class DecisionMark:
+    """A reviewer's mark on one change, as stored for a base and head pair."""
+
+    decision: str
+    edited_value: ChangeValue | None = None
+    comment: str | None = None
+    user_id: str | None = None
+    updated_at: str | None = None
+    # True when the mark was made against an older head commit.
+    stale: bool = False
+
+
+UNDECIDED = "undecided"
+
+
 @dataclass(slots=True)
 class CompareItem:
     change_id: str
@@ -163,6 +179,7 @@ class CompareItem:
     origin: str = "human"
     batch_id: str | None = None
     depends_on: str | None = None
+    decision: DecisionMark | None = None
 
 
 @dataclass(slots=True)
@@ -179,8 +196,13 @@ class CompareFilters:
     language: Sequence[str] = ()
     origin: Sequence[str] = ()
     entity_type: Sequence[str] = ()
+    decision: Sequence[str] = ()
 
     def matches(self, item: CompareItem) -> bool:
+        if self.decision:
+            current = item.decision.decision if item.decision else UNDECIDED
+            if current not in self.decision:
+                return False
         if self.change_type and item.change_type not in self.change_type:
             return False
         if self.language and item.language not in self.language:
@@ -191,7 +213,7 @@ class CompareFilters:
 
     def fingerprint(self) -> str:
         parts = [sorted(self.change_type), sorted(self.language)]
-        parts += [sorted(self.origin), sorted(self.entity_type)]
+        parts += [sorted(self.origin), sorted(self.entity_type), sorted(self.decision)]
         return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:16]
 
 
@@ -202,6 +224,7 @@ class CompareSummary:
     by_origin: dict[str, int]
     entities_changed: int
     total_changes: int
+    by_decision: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -561,12 +584,14 @@ def summarize(items: Sequence[CompareItem]) -> CompareSummary:
     by_type = Counter(item.change_type for item in items)
     by_language = Counter(item.language for item in items if item.language)
     by_origin = Counter(item.origin for item in items)
+    by_decision = Counter(item.decision.decision if item.decision else UNDECIDED for item in items)
     return CompareSummary(
         by_change_type=dict(sorted(by_type.items())),
         by_language=dict(sorted(by_language.items())),
         by_origin=dict(sorted(by_origin.items())),
         entities_changed=len({item.entity.iri for item in items}),
         total_changes=len(items),
+        by_decision=dict(sorted(by_decision.items())),
     )
 
 

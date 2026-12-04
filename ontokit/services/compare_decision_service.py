@@ -1,0 +1,173 @@
+"""Store and apply reviewer decisions on compare changes."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from typing import Any
+from uuid import UUID, uuid4
+
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ontokit.models.compare_decision import CompareDecision
+from ontokit.services.compare_service import ChangeValue, CompareItem, DecisionMark
+
+# Rows per upsert statement: 10 columns each stays far below asyncpg's
+# 32,767-parameter limit.
+_UPSERT_CHUNK = 1_000
+_EDITABLE_TYPES = frozenset(
+    {
+        "label_added",
+        "label_changed",
+        "definition_added",
+        "definition_changed",
+        "annotation_added",
+        "annotation_changed",
+    }
+)
+
+
+class DecisionError(ValueError):
+    """A decision request does not fit the current comparison."""
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionInput:
+    change_id: str
+    decision: str
+    edited_value: str | None = None
+    comment: str | None = None
+
+
+def _edited(item: CompareItem, text: str) -> ChangeValue:
+    after = item.after
+    if item.change_type not in _EDITABLE_TYPES or after is None or after.kind != "literal":
+        raise DecisionError(f"Change {item.change_id} has no literal value to edit")
+    return ChangeValue("literal", text, after.language, after.datatype)
+
+
+def _value_json(value: ChangeValue | None) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    return {
+        "kind": value.kind,
+        "value": value.value,
+        "language": value.language,
+        "datatype": value.datatype,
+    }
+
+
+def _value_from_json(data: dict[str, Any] | None) -> ChangeValue | None:
+    if not data:
+        return None
+    return ChangeValue(data["kind"], data["value"], data.get("language"), data.get("datatype"))
+
+
+class CompareDecisionService:
+    def __init__(self, db: AsyncSession) -> None:
+        self._db = db
+
+    async def load(self, project_id: UUID, base_ref: str, head_ref: str) -> list[CompareDecision]:
+        rows = await self._db.scalars(
+            select(CompareDecision).where(
+                CompareDecision.project_id == project_id,
+                CompareDecision.base_ref == base_ref,
+                CompareDecision.head_ref == head_ref,
+            )
+        )
+        return list(rows)
+
+    @staticmethod
+    def apply(
+        items: Sequence[CompareItem], marks: Sequence[CompareDecision], head_sha: str
+    ) -> list[CompareItem]:
+        """Return items carrying their marks; items without one are returned as-is."""
+        by_change = {mark.change_id: mark for mark in marks}
+        merged: list[CompareItem] = []
+        for item in items:
+            mark = by_change.get(item.change_id)
+            if mark is None:
+                merged.append(item)
+                continue
+            decision = DecisionMark(
+                decision=mark.decision,
+                edited_value=_value_from_json(mark.edited_value),
+                comment=mark.comment,
+                user_id=mark.user_id,
+                updated_at=mark.updated_at.isoformat() if mark.updated_at else None,
+                stale=mark.head_sha != head_sha,
+            )
+            merged.append(replace(item, decision=decision))
+        return merged
+
+    @staticmethod
+    def orphaned(items: Sequence[CompareItem], marks: Sequence[CompareDecision]) -> list[str]:
+        """Return the change IDs of marks whose change no longer exists."""
+        present = {item.change_id for item in items}
+        return sorted(mark.change_id for mark in marks if mark.change_id not in present)
+
+    async def upsert(
+        self,
+        *,
+        project_id: UUID,
+        base_ref: str,
+        head_ref: str,
+        base_sha: str,
+        head_sha: str,
+        items: Sequence[CompareItem],
+        inputs: Sequence[DecisionInput],
+        user_id: str,
+    ) -> int:
+        """Set marks for the given changes; every change must exist in ``items``."""
+        by_id = {item.change_id: item for item in items}
+        unknown = sorted({entry.change_id for entry in inputs} - by_id.keys())
+        if unknown:
+            shown = ", ".join(unknown[:5])
+            raise DecisionError(f"{len(unknown)} change IDs are not in this comparison: {shown}")
+
+        rows: dict[str, dict[str, Any]] = {}
+        for entry in inputs:
+            edited = None
+            if entry.edited_value is not None:
+                if entry.decision != "accepted":
+                    raise DecisionError("An edited value can only be accepted")
+                edited = _value_json(_edited(by_id[entry.change_id], entry.edited_value))
+            # A later entry for the same change wins, as a repeated PUT would.
+            rows[entry.change_id] = {
+                "id": uuid4(),
+                "project_id": project_id,
+                "base_ref": base_ref,
+                "head_ref": head_ref,
+                "change_id": entry.change_id,
+                "decision": entry.decision,
+                "edited_value": edited,
+                "comment": entry.comment,
+                "base_sha": base_sha,
+                "head_sha": head_sha,
+                "user_id": user_id,
+            }
+
+        dialect = self._db.get_bind().dialect.name
+        insert = pg_insert if dialect == "postgresql" else sqlite_insert
+        values = list(rows.values())
+        for start in range(0, len(values), _UPSERT_CHUNK):
+            statement = insert(CompareDecision).values(values[start : start + _UPSERT_CHUNK])
+            excluded = statement.excluded
+            await self._db.execute(
+                statement.on_conflict_do_update(
+                    index_elements=["project_id", "base_ref", "head_ref", "change_id"],
+                    set_={
+                        "decision": excluded.decision,
+                        "edited_value": excluded.edited_value,
+                        "comment": excluded.comment,
+                        "base_sha": excluded.base_sha,
+                        "head_sha": excluded.head_sha,
+                        "user_id": excluded.user_id,
+                        "updated_at": func.now(),
+                    },
+                )
+            )
+        return len(values)
