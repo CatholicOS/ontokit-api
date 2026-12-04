@@ -90,6 +90,34 @@ Each item's `origin` and `batch_id` come from three ledgers, checked in order:
 
 Every other change reads `human`. The retention job purges statement proposals on the same schedule as generated entities (`LLM_GENERATED_ENTITY_RETENTION_DAYS`, default 365).
 
+## Draft intake
+
+`POST /api/v1/projects/{project_id}/drafts` takes a multipart upload.
+
+| Field | Required | Notes |
+|---|---|---|
+| `file` | yes | Turtle, RDF/XML, OWL/XML (`.owl`, `.rdf`, `.xml`, `.owx`), N3, N-Triples, or JSON-LD. Same size limit as project import. |
+| `name` | no | Short label for the branch name. At most 80 characters. |
+| `base` | no | Branch to draft from; default branch if omitted. |
+| `model` | no | Name of the model that produced the draft, stored with each proposal. |
+
+The server parses the file, normalizes it through the deterministic Turtle serializer, and commits it to `draft/<name>-<first 8 hex of batch_id>`. It records every added and removed statement under one `batch_id`, and returns:
+
+```json
+{"branch": "draft/spanish-labels-1a2b3c4d", "base": "main", "base_sha": "…", "head_sha": "…",
+ "batch_id": "1a2b3c4d-…", "changes": 4, "statements_recorded": 5,
+ "compare_url": "/api/v1/projects/{id}/compare?base=main&head=draft%2Fspanish-labels-1a2b3c4d"}
+```
+
+| Code | When |
+|---|---|
+| 403 | The caller is below editor. |
+| 404 | Unknown project or no history. |
+| 413 | The file exceeds the import limit, or the draft changes more than 250,000 statements. |
+| 422 | Unsupported or unparsable file, empty file, unknown base branch, a draft identical to the base, or a project not stored as Turtle. |
+| 429 | The role's daily AI limit is spent. One intake counts as one call. |
+| 503 | The commit or ledger write failed. The branch is removed again. |
+
 ## Errors
 
 | Code | When |

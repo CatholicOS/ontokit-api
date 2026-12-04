@@ -1,0 +1,113 @@
+"""Draft intake to compare through the real HTTP application on PostgreSQL.
+
+PostgreSQL, Git, the branch lock, the ledger, and the origin resolver are real.
+Authentication is substituted; the rate limiter fails open without Redis.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import AsyncIterator
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+import pytest_asyncio
+from sqlalchemy import delete, func, select
+
+from ontokit import main
+from ontokit.api.routes import compare, drafts
+from ontokit.core.auth import CurrentUser, get_current_user, get_current_user_optional
+from ontokit.core.database import async_session_maker
+from ontokit.git.bare_repository import BareGitRepositoryService
+from ontokit.models.ai_proposed_statement import AIProposedStatement
+from ontokit.models.project import Project, ProjectMember
+from ontokit.services.compare_service import compare_cache
+
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.skipif(not os.environ.get("DATABASE_URL"), reason="DATABASE_URL not set"),
+]
+
+USER = CurrentUser(id="draft-editor", name="Dana Draft", email="dana@example.test")
+ORIGINAL = b"""@prefix : <http://example.org/onto#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+:Contract a owl:Class ; rdfs:label "Contract"@en ; rdfs:comment "Old note" .
+:Party a owl:Class ; rdfs:label "Party"@en .
+"""
+ENRICHED = b"""@prefix : <http://example.org/onto#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+:Contract a owl:Class ; rdfs:label "Contract"@en ; rdfs:label "Contrato"@es ;
+    rdfs:comment "New note" ; rdfs:seeAlso :Party .
+:Party a owl:Class ; rdfs:label "Party"@en ; rdfs:label "Parte"@es .
+:Lease a owl:Class ; rdfs:label "Lease"@en ; rdfs:subClassOf :Contract .
+"""
+
+
+@pytest_asyncio.fixture
+async def project_id(tmp_path: Path) -> AsyncIterator[UUID]:
+    pid = uuid4()
+    git = BareGitRepositoryService(base_path=str(tmp_path))
+    git.initialize_repository(
+        project_id=pid,
+        ontology_content=ORIGINAL,
+        filename="ontology.ttl",
+        author_name="Owner",
+        author_email="owner@example.test",
+        project_name="Round trip",
+    )
+    async with async_session_maker() as db:
+        project = Project(
+            id=pid, name="Round trip", owner_id="owner", source_file_path="ontology.ttl"
+        )
+        project.members.append(ProjectMember(user_id=USER.id, role="editor"))
+        db.add(project)
+        await db.commit()
+
+    main.app.dependency_overrides[get_current_user] = lambda: USER
+    main.app.dependency_overrides[get_current_user_optional] = lambda: USER
+    main.app.dependency_overrides[drafts.get_git] = lambda: git
+    main.app.dependency_overrides[compare.get_git] = lambda: git
+    compare_cache.clear()
+    try:
+        yield pid
+    finally:
+        main.app.dependency_overrides.clear()
+        compare_cache.clear()
+        async with async_session_maker() as db:
+            await db.execute(delete(Project).where(Project.id == pid))
+            await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_draft_changes_read_as_ai_in_compare(project_id: UUID) -> None:
+    transport = httpx.ASGITransport(app=main.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        created = await client.post(
+            f"/api/v1/projects/{project_id}/drafts",
+            files={"file": ("enriched.ttl", ENRICHED)},
+            data={"name": "es", "model": "stub-model"},
+        )
+        assert created.status_code == 201, created.text
+        draft = created.json()
+
+        compare_cache.clear()  # Force a fresh comparison from the committed file.
+        listed = await client.get(draft["compare_url"])
+        assert listed.status_code == 200, listed.text
+        body = listed.json()
+
+    assert body["head_sha"] == draft["head_sha"]
+    assert body["total"] == draft["changes"] == 7
+    assert {(i["origin"], i["batch_id"]) for i in body["items"]} == {("ai", draft["batch_id"])}
+
+    async with async_session_maker() as db:
+        stored = await db.scalar(
+            select(func.count())
+            .select_from(AIProposedStatement)
+            .where(AIProposedStatement.project_id == project_id)
+        )
+    # Six single-sided changes plus both sides of the comment change.
+    assert stored == draft["statements_recorded"] == 8

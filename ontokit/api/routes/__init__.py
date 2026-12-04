@@ -7,6 +7,7 @@ from ontokit.api.routes import (
     anonymous_suggestions,
     auth,
     compare,
+    drafts,
     duplicate_check,
     embeddings,
     generation,
@@ -78,6 +79,7 @@ router.include_router(normalization.router, prefix="/projects", tags=["Normaliza
 router.include_router(quality.router, prefix="/projects", tags=["Quality"])
 router.include_router(analytics.router, prefix="/projects", tags=["Analytics"])
 router.include_router(compare.router, prefix="/projects", tags=["Compare"])
+router.include_router(drafts.router, prefix="/projects", tags=["Compare"])
 router.include_router(embeddings.router, prefix="/projects", tags=["Embeddings"])
 router.include_router(semantic_search.router, prefix="/projects", tags=["Semantic Search"])
 router.include_router(suggestions.router, prefix="/projects", tags=["Suggestions"])

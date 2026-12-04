@@ -84,3 +84,14 @@ class CompareResponse(BaseModel):
     total: int = Field(description="Items matching the filters.")
     items: list[CompareItem]
     next_cursor: str | None = None
+
+
+class DraftIntakeResponse(BaseModel):
+    branch: str = Field(description="The new draft branch.")
+    base: str
+    base_sha: str
+    head_sha: str
+    batch_id: str = Field(description="AI batch every recorded statement carries.")
+    changes: int = Field(description="Compare items between base and the draft.")
+    statements_recorded: int
+    compare_url: str

@@ -70,9 +70,7 @@ async def test_distinct_decision_lifecycle_is_idempotent_and_fingerprint_bound(
 
     try:
         first = await service.mark_distinct(project_id, initial_request, "editor-1", "editor-1")
-        repeated = await service.mark_distinct(
-            project_id, initial_request, "editor-1", "editor-1"
-        )
+        repeated = await service.mark_distinct(project_id, initial_request, "editor-1", "editor-1")
         assert repeated.id == first.id
 
         suppressed = await service.check(
@@ -100,9 +98,7 @@ async def test_distinct_decision_lifecycle_is_idempotent_and_fingerprint_bound(
         assert resurfaced.verdict == "block"
         assert [candidate.iri for candidate in resurfaced.candidates] == [candidate_iri]
 
-        successor = await service.mark_distinct(
-            project_id, changed_request, "editor-1", "editor-1"
-        )
+        successor = await service.mark_distinct(project_id, changed_request, "editor-1", "editor-1")
         await real_db_session.refresh(first)
         assert successor.id != first.id
         assert first.revoked_by == "editor-1"

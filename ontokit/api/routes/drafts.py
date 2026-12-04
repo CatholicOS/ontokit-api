@@ -1,0 +1,245 @@
+"""Draft intake: an AI-enriched ontology becomes a reviewable draft branch."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+from typing import Annotated, Any
+from urllib.parse import quote
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile, status
+from rdflib import Graph
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ontokit.api.routes.compare import MAX_COMPARE_CHANGES
+from ontokit.core.auth import RequiredUser
+from ontokit.core.database import get_db
+from ontokit.core.limits import MAX_TURTLE_PAYLOAD_BYTES
+from ontokit.git import GitRepositoryService, get_git_service, serialize_deterministic
+from ontokit.schemas.compare import DraftIntakeResponse
+from ontokit.services.branch_lock import branch_write_lock
+from ontokit.services.change_history_reconciler import enqueue_change_history
+from ontokit.services.commit_identity import resolve_commit_author
+from ontokit.services.compare_service import (
+    CompareResult,
+    CompareTooLarge,
+    compare_cache,
+    compare_graphs,
+)
+from ontokit.services.llm.rate_limiter import FAIL_OPEN_EVENT, check_rate_limit
+from ontokit.services.ontology import FORMAT_MAP
+from ontokit.services.project_service import get_project_service
+from ontokit.services.statement_origin_service import StatementOriginService
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+
+MAX_DRAFT_FILE_SIZE = MAX_TURTLE_PAYLOAD_BYTES
+_EDITOR_ROLES = ("owner", "admin", "editor")
+_SLUG_CHARS = re.compile(r"[^a-z0-9]+")
+_ModelName = Annotated[str | None, Form(max_length=255, pattern=r"^[^\x00]*$")]
+_DraftName = Annotated[str | None, Form(max_length=80, pattern=r"^[^\x00]*$")]
+_BaseBranch = Annotated[str | None, Form(max_length=255, pattern=r"^[^\x00]+$")]
+
+
+def get_git() -> GitRepositoryService:
+    return get_git_service()
+
+
+def _get_redis() -> Any:
+    try:
+        from ontokit.main import redis_pool
+    except ImportError:
+        return None
+    return redis_pool
+
+
+def _slug(name: str | None) -> str:
+    slug = _SLUG_CHARS.sub("-", (name or "").lower()).strip("-")[:40].strip("-")
+    return slug or "ai"
+
+
+def _parse_upload(content: bytes, filename: str) -> Graph:
+    ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    rdf_format = FORMAT_MAP.get(ext)
+    if rdf_format is None:
+        raise ValueError(f"Unsupported file format: {ext or 'none'}")
+    graph = Graph()
+    graph.parse(data=content, format=rdf_format)
+    if len(graph) == 0:
+        raise ValueError("The file holds no statements")
+    return graph
+
+
+def _prepare(
+    git: GitRepositoryService,
+    project_id: UUID,
+    filename: str,
+    base_branch: str,
+    upload: bytes,
+    upload_name: str,
+) -> tuple[str, bytes, CompareResult]:
+    """Parse, normalize, and compare the draft against the base head (blocking)."""
+    repo = git.get_repository(project_id)
+    base_sha = repo.get_branch_commit_hash(base_branch)
+    draft = _parse_upload(upload, upload_name)
+    normalized = serialize_deterministic(draft).encode()
+    base_graph = Graph()
+    base_graph.parse(data=repo.read_file(base_sha, filename), format="turtle")
+    result = compare_graphs(base_graph, draft, max_changes=MAX_COMPARE_CHANGES)
+    return base_sha, normalized, result
+
+
+async def _check_rate(project_id: UUID, user_id: str, role: str) -> None:
+    """Charge one call against the role's daily LLM limit, failing open like generation."""
+    redis = _get_redis()
+    if redis is None:
+        logger.warning(
+            "ALERT %s: rate limiter failed open during draft_intake "
+            "(Redis pool absent, call allowed) — project=%s user=%s",
+            FAIL_OPEN_EVENT,
+            project_id,
+            user_id,
+            extra={"event": FAIL_OPEN_EVENT, "operation": "draft_intake"},
+        )
+        return
+    if not await check_rate_limit(redis, str(project_id), user_id, role):
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            f"Daily AI limit reached for your role ({role}). Try again tomorrow.",
+        )
+
+
+@router.post(
+    "/{project_id}/drafts",
+    response_model=DraftIntakeResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_draft(
+    project_id: UUID,
+    file: UploadFile,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    git: Annotated[GitRepositoryService, Depends(get_git)],
+    user: RequiredUser,
+    name: _DraftName = None,
+    base: _BaseBranch = None,
+    model: _ModelName = None,
+) -> DraftIntakeResponse:
+    """Commit an AI-enriched ontology file to a new draft branch for review.
+
+    The file is parsed, normalized through the deterministic Turtle serializer,
+    and committed to ``draft/<name>-<batch>`` from ``base`` (the default branch
+    if omitted). Every statement it adds or removes is recorded as an AI
+    proposal under one ``batch_id``, so the compare view reads them as ``ai``.
+    Requires the editor role or higher and counts as one call against the
+    role's daily AI limit.
+    """
+    project = await get_project_service(db).get(project_id, user)
+    role = project.user_role or "viewer"
+    if role not in _EDITOR_ROLES:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Must be an editor or higher to add drafts")
+    if not project.source_file_path or not git.repository_exists(project_id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Project has no ontology history")
+    filename = project.git_ontology_path or os.path.basename(project.source_file_path)
+    if FORMAT_MAP.get(os.path.splitext(filename)[1].lower()) != "turtle":
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "Draft intake needs a project whose ontology is stored as Turtle",
+        )
+
+    upload = await file.read(MAX_DRAFT_FILE_SIZE + 1)
+    if len(upload) > MAX_DRAFT_FILE_SIZE:
+        raise HTTPException(
+            status.HTTP_413_CONTENT_TOO_LARGE,
+            f"File too large. Maximum size is {MAX_DRAFT_FILE_SIZE // (1024 * 1024)} MB",
+        )
+    await _check_rate(project_id, user.id, role)
+
+    base_branch: str = (
+        base if base is not None else await asyncio.to_thread(git.get_default_branch, project_id)
+    )
+    try:
+        base_sha, normalized, result = await asyncio.to_thread(
+            _prepare, git, project_id, filename, base_branch, upload, file.filename or ""
+        )
+    except CompareTooLarge as exc:
+        raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    except Exception as exc:
+        logger.warning("Draft intake could not read project %s: %s", project_id, exc)
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "The file or the base branch could not be read"
+        ) from exc
+    if not result.items:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "The draft makes no changes to the base"
+        )
+
+    batch_id = uuid4()
+    branch = f"draft/{_slug(name)}-{batch_id.hex[:8]}"
+    author_name, author_email = await resolve_commit_author(db, user)
+    async with branch_write_lock(db, project_id, branch):
+        try:
+            await asyncio.to_thread(git.create_branch, project_id, branch, base_sha)
+            commit = await asyncio.to_thread(
+                lambda: git.commit_changes(
+                    project_id=project_id,
+                    ontology_content=normalized,
+                    filename=filename,
+                    message=f"Add AI draft {batch_id} from {file.filename or 'upload'}",
+                    author_name=author_name,
+                    author_email=author_email,
+                    branch_name=branch,
+                )
+            )
+            recorded = await StatementOriginService(db).record(
+                project_id=project_id,
+                batch_id=batch_id,
+                branch=branch,
+                items=result.items,
+                source="draft_intake",
+                user_id=user.id,
+                model=model,
+            )
+            await db.commit()
+        except Exception as exc:
+            await db.rollback()
+            try:
+                await asyncio.to_thread(git.delete_branch, project_id, branch, True)
+            except Exception:
+                logger.critical(
+                    "Could not remove draft branch %s of project %s after a failed intake",
+                    branch,
+                    project_id,
+                    exc_info=True,
+                )
+            logger.exception("Draft intake failed for project %s", project_id)
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE, "The draft could not be saved; try again"
+            ) from exc
+
+    # The committed file parses to the same canonical statements as the upload.
+    compare_cache.put((str(project_id), filename, base_sha, commit.hash), result)
+    try:
+        await enqueue_change_history(project_id, branch, git=git)
+    except Exception:
+        logger.warning("Could not queue change history for draft %s", branch, exc_info=True)
+
+    return DraftIntakeResponse(
+        branch=branch,
+        base=base_branch,
+        base_sha=base_sha,
+        head_sha=commit.hash,
+        batch_id=str(batch_id),
+        changes=len(result.items),
+        statements_recorded=recorded,
+        compare_url=(
+            f"/api/v1/projects/{project_id}/compare?base={quote(base_branch, safe='')}"
+            f"&head={quote(branch, safe='')}"
+        ),
+    )
