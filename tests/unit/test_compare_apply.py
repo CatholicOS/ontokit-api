@@ -114,3 +114,24 @@ def test_removing_a_declaration_preserves_rejected_label_removal() -> None:
 
     expected = _graph(PREFIXES + ':A rdfs:label "Keep me" .')
     assert isomorphic(apply_accepted(base, head, [removal]), expected)
+
+
+def test_removing_blank_root_preserves_shared_descendant() -> None:
+    base = _graph(PREFIXES + ':A :p [ :q _:child ] . :B :p _:child . _:child :value "keep" .')
+    head = _graph(PREFIXES + ':B :p [ :value "keep" ] .')
+    items = compare_graphs(base, head).items
+    assert len(items) == 1
+    assert isomorphic(apply_accepted(base, head, items), head)
+
+
+def test_adding_edges_preserves_shared_blank_node_identity() -> None:
+    base = _graph(PREFIXES)
+    head = _graph(PREFIXES + ':A :p _:shared . :B :p _:shared . _:shared :value "keep" .')
+    assert isomorphic(apply_accepted(base, head, compare_graphs(base, head).items), head)
+
+
+def test_rdf_nil_predicate_and_value_are_a_named_triple() -> None:
+    empty = _graph(PREFIXES)
+    named = _graph(PREFIXES + ":A rdf:nil rdf:nil .")
+    for base, head in ((empty, named), (named, empty)):
+        assert isomorphic(apply_accepted(base, head, compare_graphs(base, head).items), head)

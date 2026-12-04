@@ -684,12 +684,14 @@ class ApplyError(ValueError):
 
 
 _Triple = tuple[Node, Node, Node]
+# A missing predicate distinguishes a virtual axiom root from a real RDF triple.
+_Carrier = tuple[Node, Node | None, Node]
 
 
-def _index(graph: Graph) -> dict[_Statement, list[_Triple]]:
+def _index(graph: Graph) -> dict[_Statement, list[_Carrier]]:
     """Map each canonical statement to the triples (or axiom roots) that carry it."""
     canon = _Canonicalizer(graph)
-    index: dict[_Statement, list[_Triple]] = defaultdict(list)
+    index: dict[_Statement, list[_Carrier]] = defaultdict(list)
     referenced: set[BNode] = set()
     blank_subjects: set[BNode] = set()
     for s, p, o in graph:
@@ -703,7 +705,7 @@ def _index(graph: Graph) -> dict[_Statement, list[_Triple]]:
         text = canon.blank(root)
         axiom_iri = AXIOM_IRI_PREFIX + hashlib.sha256(text.encode()).hexdigest()[:24]
         index[_Statement(axiom_iri, "", _Value("blank", text, None, None))].append(
-            (root, RDF.nil, RDF.nil)
+            (root, None, root)
         )
     return index
 
@@ -724,34 +726,37 @@ def _closure(graph: Graph, node: Node) -> list[_Triple]:
     return found
 
 
-def _remove(graph: Graph, triple: _Triple) -> None:
-    s, p, o = triple
-    if p == RDF.nil and o == RDF.nil:  # An anonymous axiom root.
-        for t in _closure(graph, s):
-            graph.remove(t)
-        return
-    graph.remove(triple)
-    if isinstance(o, BNode) and not any(True for _ in graph.subjects(None, o)):
-        for t in _closure(graph, o):
-            graph.remove(t)
+def _remove(graph: Graph, carrier: _Carrier) -> None:
+    s, p, o = carrier
+    if p is not None:
+        graph.remove((s, p, o))
+
+    closure = _closure(graph, o)
+    subjects = {subject for subject, _, _ in closure}
+    # A retained edge may refer to the root or any descendant in the closure.
+    retained = {
+        node
+        for node in subjects
+        if any(source not in subjects for source in graph.subjects(None, node))
+    }
+    protected = {subject for node in retained for subject, _, _ in _closure(graph, node)}
+    for triple in closure:
+        if triple[0] not in protected:
+            graph.remove(triple)
 
 
-def _copy(source: Graph, target: Graph, triple: _Triple) -> None:
-    """Copy a statement and its blank-node closure with fresh blank nodes."""
-    fresh: dict[BNode, BNode] = {}
+def _copy(source: Graph, target: Graph, carrier: _Carrier, fresh: dict[BNode, BNode]) -> None:
+    """Copy a statement and its blank-node closure with shared node identities."""
 
     def mapped(node: Node) -> Node:
         if isinstance(node, BNode):
             return fresh.setdefault(node, BNode())
         return node
 
-    s, p, o = triple
-    if p == RDF.nil and o == RDF.nil:
-        closure = _closure(source, s)
-    else:
+    s, p, o = carrier
+    if p is not None:
         target.add((mapped(s), p, mapped(o)))
-        closure = _closure(source, o)
-    for cs, cp, co in closure:
+    for cs, cp, co in _closure(source, o):
         target.add((mapped(cs), cp, mapped(co)))
 
 
@@ -792,6 +797,7 @@ def apply_accepted(base: Graph, head: Graph, accepted: Sequence[CompareItem]) ->
             for triple in base_index.get(_statement(item, item.before), []):
                 _remove(result, triple)
 
+    fresh: dict[BNode, BNode] = {}
     for item in accepted:
         edited = item.decision.edited_value if item.decision else None
         if edited is not None:
@@ -803,5 +809,5 @@ def apply_accepted(base: Graph, head: Graph, accepted: Sequence[CompareItem]) ->
         carriers = head_index.get(_statement(item, item.after))
         if not carriers:
             raise ApplyError(f"Change {item.change_id} is not in the head graph")
-        _copy(head, result, carriers[0])
+        _copy(head, result, carriers[0], fresh)
     return result
