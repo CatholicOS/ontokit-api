@@ -14,10 +14,14 @@ Status: built on `claude/compare-review-1204` (2026-12-04). This file is the aut
 | `language` | no | Repeatable. Matched case-insensitively against the literal's language tag. Items without a tag never match. At most 50 values. |
 | `origin` | no | Repeatable. `human`, `ai`, or `ai_edited`. |
 | `entity_type` | no | Repeatable. `class`, `object_property`, `datatype_property`, `annotation_property`, `property`, `individual`, or `axiom`. |
+| `entity` | no | Repeatable entity IRI, at most 50. |
+| `subtree` | no | One IRI. Includes distinct descendants in the class or property hierarchy. An unknown IRI matches nothing. |
 | `limit` | no | 1 to 500, default 100. This is the response cap. |
 | `cursor` | no | The `next_cursor` from the previous page. At most 512 characters. |
 
 Access follows project read access, the same check as `GET /revisions/diff`.
+
+Entity and subtree filters can be combined and are bound to the cursor. Subtrees place surviving entities under their head parents and removed entities under their base parents. A move's parent changes match under its old parents and its other changes follow the head hierarchy. The `undecided` filter includes unmarked changes and marks reset to `pending`. The explicit `pending` filter still selects reset marks.
 
 ## Response
 
@@ -57,7 +61,7 @@ Access follows project read access, the same check as `GET /revisions/diff`.
 
 1. **`before` and `after` are objects**, not strings: `{kind, value, language, datatype}`. `kind` is `literal`, `iri`, or `blank`. A blank value is a canonical rendering of the anonymous structure, such as a restriction or a list, so the web can show it and the API can match it later.
 2. **`axiom_added` and `axiom_removed`** are new change types. They cover anonymous axioms that no named entity refers to, such as `owl:AllDisjointClasses`. Their entity IRI is `urn:ontokit:axiom:<hash>`, their type is `axiom`, and their `property` is empty.
-3. **`depends_on`** is new. It names the `entity_added` item that every other change on a new entity needs. When the expert rejects the entity, the web should reject its dependents with it. Changes on a removed entity carry no dependency, because applying `entity_removed` must remove the entity's remaining statements (Unit 5).
+3. **`depends_on`** is new. It names the `entity_added` item that every other change on a new entity needs. The API applies dependency closure when the reviewer accepts or rejects a change. Changes on a removed entity carry no dependency, because applying `entity_removed` must remove the entity's remaining statements (Unit 5).
 4. **`total`** counts the items that match the filters. `summary` always covers the whole comparison, so filter chips can show counts.
 5. **`summary.total_changes`** is new.
 
@@ -98,12 +102,26 @@ Reviewer marks key on the project, `base`, `head` (as the client names them, usu
 - **`PUT /compare/decisions`** takes `{base, head, base_sha, head_sha, decisions: [{change_id, decision, edited_value?, comment?}]}`, at most 500 entries.
   - `decision` is `accepted`, `rejected`, or `pending` (reset).
   - `edited_value` is replacement text for a label, definition, or annotation that is `_added` or `_changed`. It keeps the change's language and datatype and requires `accepted`.
-- **`POST /compare/decisions/bulk`** takes `{base, head, base_sha, head_sha, filters: {change_type, language, origin, entity_type, decision}, decision, comment?}` and marks every matching change. It returns `{updated}`.
+- **`POST /compare/decisions/preview`** takes `{base, head, base_sha, head_sha, decision, change_ids?, filters?, overwrite?}`. Supply exactly one of up to 500 explicit IDs or the same filters as `GET /compare`. Preview returns `will_change` (all marks the write would store), `will_overwrite` (accepted or rejected marks it would replace), `closure`, `reverses_rejections`, `overrides_acceptances`, and `multi_parent_entities` (the number of directly matched entities with more than one head parent). The first two lists hold `{change_id, iri, label, current_decision}`; `overrides_acceptances` omits the label. An unmarked change has `current_decision: null`. Preview stores nothing.
+- **`POST /compare/decisions/bulk`** takes `{base, head, base_sha, head_sha, filters, decision, comment?, overwrite?, expected_count?, reverse_rejections?}`. By default it selects only matching undecided changes, including marks reset to `pending`. To replace decided marks in the filter, set `overwrite: true`, include `accepted` or `rejected` in `filters.decision`, and pass the preview's `will_overwrite` as `expected_count`. A missing or mismatched count returns 409 with `detail.code: "count_mismatch"` and `detail.will_overwrite`. List view can clear decisions using `decision: "pending"` in filtered overwrite preview and bulk.
+- **PUT and bulk responses** return `{updated, closure_applied}`. Both writes store the closure and the selected decisions in the same transaction. Accepting changes also accepts required declarations. Rejecting an added entity also rejects its dependents, including edited acceptances. Move halves receive the same decision, including on reset. A write that needs to accept a rejected dependency returns 409 with `detail.code: "closure_rejected"` and `detail.reverses_rejections` unless the client passes `reverse_rejections: true`.
 - **`GET /compare/decisions?base=&head=`** lists every stored mark with `stale` and `orphaned`. A mark is orphaned when its change no longer exists between base and head.
 
-Both writes need editor or above. `base_sha` and `head_sha` are the commits the reviewer saw. If either ref has moved, the server stores nothing and answers 409 with the current SHAs. An unknown `change_id`, or an edit on a change that cannot take one, answers 422, and nothing in that request is stored.
+Preview and both decision writes need editor or above. `base_sha` and `head_sha` are the commits the reviewer saw. If either ref has moved, the server stores nothing and answers 409 with the current SHAs. An unknown `change_id`, or an edit on a change that cannot take one, answers 422, and nothing in that request is stored.
 
 With a `decision` filter, offset cursors can skip or repeat items when marks change between pages. Reload from the first page after deciding.
+
+## Tree
+
+All three routes use the same project read access, `base` and `head` refs as `GET /compare`. Their `kind` is `class` by default or `property` for the subproperty hierarchy.
+
+- **`GET /compare/tree`** takes the compare filters and an optional `parent` IRI. It returns `{base_sha, head_sha, parent, nodes, unplaced?}`. Omit `parent` to list roots. A parent outside the chosen hierarchy returns 404.
+- **`GET /compare/locate`** takes one `entity` IRI and returns `{paths}`. It returns up to ten root-to-entity IRI paths, preferring head-side parent links, or 404 if the entity is absent from the chosen hierarchy.
+- **`GET /compare/next`** takes the compare filters, optional `after` change ID, and `direction` (`next` by default or `prev`). It returns `{change, path}` in depth-first, label-sorted tree order, with each entity's changes in the usual compare order. When the `decision` filter is omitted, it selects undecided changes, including pending marks. An anchor remains valid when its decision changes. Without an anchor, next starts at the first match and prev at the last. At either end or with an unknown anchor, it returns `{change: null, path: []}`.
+
+A tree node has `iri`, `label`, `entity_type`, `status` (`added`, `removed`, `changed`, `moved`, `moved_from`, or `unchanged`), `moved_from` and `moved_to` IRI lists, `has_children`, and `counts`. The counts are `matching` and `undecided` for the subtree and `self_matching` and `self_undecided` for the row. The response shows only rows with matching changes in their subtree and counts a shared descendant once per subtree. A removed entity uses its base parent links. A move ghost under an old parent holds both structural changes and has no children. Changes to other fields follow the moved entity under its head parents. An empty parent list is represented by `[]`.
+
+At the roots only, `unplaced` holds `matching` and `undecided` counts for anonymous axioms and other changes with no class or property placement. Individuals use the List view's entity-type filter.
 
 ## Apply accepted changes
 
@@ -151,9 +169,9 @@ The server parses the file, normalizes it through the deterministic Turtle seria
 | Code | When |
 |---|---|
 | 404 | Unknown project, no history, an unresolvable ref, or no ontology file at a ref. |
-| 409 | The cursor was issued for other commits: a ref moved. Restart from the first page. |
+| 409 | A ref moved or the entity/subtree scope changed. Restart from the first page. |
 | 413 | More than 250,000 changed statements. |
-| 422 | Bad parameters, a malformed cursor or one issued for other filters, or an ontology that does not parse. |
+| 422 | Bad parameters, a malformed cursor or one issued for different non-scope filters, or an ontology that does not parse. |
 
 ## Cost
 

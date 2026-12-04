@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from ontokit.models.pull_request import PRStatus
 
@@ -27,6 +27,7 @@ CompareChangeType = Literal[
     "axiom_added",
     "axiom_removed",
 ]
+CompareIRI = Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9+.-]*:[^\s\x00]*$")]
 CompareOrigin = Literal["human", "ai", "ai_edited"]
 
 
@@ -130,8 +131,11 @@ class CompareDecisionMark(BaseModel):
     )
 
 
+_ChangeId = Annotated[str, StringConstraints(min_length=1, max_length=32, pattern=r"^[0-9a-f]+$")]
+
+
 class DecisionEntry(BaseModel):
-    change_id: str = Field(min_length=1, max_length=32, pattern=r"^[0-9a-f]+$")
+    change_id: _ChangeId
     decision: DecisionValue
     edited_value: str | None = Field(
         default=None,
@@ -150,6 +154,7 @@ class _DecisionTarget(BaseModel):
 
 class DecisionSetRequest(_DecisionTarget):
     decisions: list[DecisionEntry] = Field(min_length=1, max_length=500)
+    reverse_rejections: bool = False
 
 
 class CompareFilterSet(BaseModel):
@@ -158,16 +163,56 @@ class CompareFilterSet(BaseModel):
     origin: list[CompareOrigin] = Field(default_factory=list, max_length=3)
     entity_type: list[str] = Field(default_factory=list, max_length=50)
     decision: list[DecisionFilter] = Field(default_factory=list, max_length=4)
+    entity: list[CompareIRI] = Field(default_factory=list, max_length=50)
+    subtree: CompareIRI | None = None
 
 
 class BulkDecisionRequest(_DecisionTarget):
     filters: CompareFilterSet
     decision: DecisionValue
     comment: str | None = Field(default=None, max_length=4_000)
+    overwrite: bool = False
+    expected_count: int | None = Field(default=None, ge=0)
+    reverse_rejections: bool = False
+
+
+class DecisionPreviewRequest(_DecisionTarget):
+    decision: DecisionValue
+    change_ids: list[_ChangeId] | None = Field(default=None, min_length=1, max_length=500)
+    filters: CompareFilterSet | None = None
+    overwrite: bool = False
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> DecisionPreviewRequest:
+        if (self.change_ids is None) == (self.filters is None):
+            raise ValueError("Supply either change_ids or filters")
+        if self.decision == "pending" and (self.filters is None or not self.overwrite):
+            raise ValueError("Previewing a reset requires filters and overwrite")
+        return self
+
+
+class DecisionPreviewMark(BaseModel):
+    change_id: str
+    iri: str
+    current_decision: DecisionValue | None
+
+
+class DecisionClosureMark(DecisionPreviewMark):
+    label: str
+
+
+class DecisionPreviewResponse(BaseModel):
+    will_change: int
+    will_overwrite: int
+    closure: list[DecisionClosureMark]
+    reverses_rejections: list[DecisionClosureMark]
+    overrides_acceptances: list[DecisionPreviewMark]
+    multi_parent_entities: int
 
 
 class DecisionSetResponse(BaseModel):
     updated: int
+    closure_applied: int
 
 
 class StoredDecision(BaseModel):
@@ -211,3 +256,45 @@ class ApplyResponse(BaseModel):
     pull_request_number: int
     pull_request_id: str
     already_existed: bool = Field(description="The pull request was reused or refreshed.")
+
+
+ReviewDirection = Literal["next", "prev"]
+ReviewNodeStatus = Literal["added", "removed", "changed", "moved", "moved_from", "unchanged"]
+
+
+class CompareUnplacedCounts(BaseModel):
+    matching: int
+    undecided: int
+
+
+class CompareTreeCounts(CompareUnplacedCounts):
+    self_matching: int
+    self_undecided: int
+
+
+class CompareTreeNode(BaseModel):
+    iri: str
+    label: str
+    entity_type: str
+    status: ReviewNodeStatus
+    moved_from: list[str]
+    moved_to: list[str]
+    has_children: bool
+    counts: CompareTreeCounts
+
+
+class CompareTreeResponse(BaseModel):
+    base_sha: str
+    head_sha: str
+    parent: str | None
+    nodes: list[CompareTreeNode]
+    unplaced: CompareUnplacedCounts | None = None
+
+
+class CompareLocateResponse(BaseModel):
+    paths: list[list[str]]
+
+
+class CompareNextResponse(BaseModel):
+    change: CompareItem | None
+    path: list[str]
