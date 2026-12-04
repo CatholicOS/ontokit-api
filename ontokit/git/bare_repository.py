@@ -641,6 +641,10 @@ class BareOntologyRepository:
         except (KeyError, ValueError, pygit2.GitError):
             pass
         else:
+            # libgit2 collapses repeated slashes, so "/main" would alias "main"
+            # and slip past every guard, lock, and ledger row keyed on the name.
+            if branch.name != f"refs/heads/{ref}":
+                raise ValueError(f"Cannot resolve reference: {ref}")
             return str(branch.peel(pygit2.Commit).id), True
 
         if not branch_only:

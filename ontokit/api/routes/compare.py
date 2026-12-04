@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, cast
@@ -137,10 +138,43 @@ def review_rdf_format(filename: str) -> str:
     return rdf_format
 
 
+_XML_ENTITY = re.compile(rb"<!ENTITY\s+(%\s+)?([^\s>]+)\s+(?:\"([^\"]*)\"|'([^']*)')")
+_MAX_XML_ENTITIES = 512
+
+
+def guard_xml_entities(content: bytes) -> None:
+    """Refuse RDF/XML whose internal entities could expand past the source limit.
+
+    The XML parser fetches nothing external, but it expands internal entities
+    up to a hundredfold. Namespace entities are common in OWL files, so they
+    stay allowed while their total expansion fits the review source limit.
+    """
+    if content[:2] in (b"\xff\xfe", b"\xfe\xff") or b"\x00" in content[:64]:
+        raise ValueError("RDF/XML must be encoded as UTF-8")
+    if b"<!ENTITY" not in content:
+        return
+    expanded = len(content)
+    declared = 0
+    for match in _XML_ENTITY.finditer(content):
+        declared += 1
+        value = match.group(3) if match.group(3) is not None else match.group(4) or b""
+        nested = re.search(rb"&(?!#)", value) is not None
+        if match.group(1) or nested or declared > _MAX_XML_ENTITIES:
+            raise ValueError("RDF/XML entity declarations of this kind are not supported")
+        expanded += content.count(b"&" + match.group(2) + b";") * len(value)
+        if expanded > MAX_REVIEW_SOURCE_BYTES:
+            raise CompareTooLarge("The RDF/XML entities expand past the 50 MiB review limit.")
+    if declared != content.count(b"<!ENTITY"):
+        raise ValueError("RDF/XML entity declarations of this kind are not supported")
+
+
 def parse_review_graph(content: bytes, filename: str) -> Graph:
     if len(content) > MAX_REVIEW_SOURCE_BYTES:
         raise CompareTooLarge("The RDF source file exceeds the 50 MiB review limit.")
-    return Graph().parse(data=content, format=review_rdf_format(filename))
+    rdf_format = review_rdf_format(filename)
+    if rdf_format == "xml":
+        guard_xml_entities(content)
+    return Graph().parse(data=content, format=rdf_format)
 
 
 def _resolve(
@@ -247,7 +281,8 @@ async def _comparison(
     except CompareTooLarge as exc:
         raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, str(exc)) from exc
     except Exception as exc:
-        logger.warning("Compare failed for project %s: %s", project_id, exc)
+        # Parser messages quote the offending input; log the error type only.
+        logger.warning("Compare failed for project %s (%s)", project_id, type(exc).__name__)
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "The ontology could not be parsed at one ref"
         ) from exc

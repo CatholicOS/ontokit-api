@@ -81,6 +81,13 @@ def _slug(name: str | None) -> str:
     return slug or "ai"
 
 
+def _upload_label(filename: str | None) -> str:
+    """Return a one-line, bounded file name that is safe inside a commit message."""
+    name = os.path.basename((filename or "").replace("\\", "/"))
+    name = "".join(ch for ch in name if ch.isprintable())[:100].strip()
+    return name or "upload"
+
+
 def _parse_upload(content: bytes, filename: str) -> Graph:
     graph = parse_review_graph(content, filename)
     if len(graph) == 0:
@@ -196,7 +203,10 @@ async def create_draft(
     except ValueError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
     except Exception as exc:
-        logger.warning("Draft intake could not read project %s: %s", project_id, exc)
+        # Parser messages quote the offending input; log the error type only.
+        logger.warning(
+            "Draft intake could not read project %s (%s)", project_id, type(exc).__name__
+        )
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "The file or the base branch could not be read"
         ) from exc
@@ -218,7 +228,7 @@ async def create_draft(
                     project_id=project_id,
                     ontology_content=normalized,
                     filename=filename,
-                    message=f"Add AI draft {batch_id} from {file.filename or 'upload'}",
+                    message=f"Add AI draft {batch_id} from {_upload_label(file.filename)}",
                     author_name=author_name,
                     author_email=author_email,
                     branch_name=branch,
