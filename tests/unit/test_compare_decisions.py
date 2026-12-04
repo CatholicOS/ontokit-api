@@ -104,7 +104,8 @@ def store(authed_client: tuple[TestClient, AsyncMock]) -> Iterator[Session]:
         mock_session.get_bind = MagicMock(return_value=db.get_bind())
         mock_session.commit.side_effect = db.commit
         mock_session.rollback.side_effect = db.rollback
-        yield db
+        with patch("ontokit.api.routes.compare.branch_write_locks", _no_lock):
+            yield db
     engine.dispose()
 
 
@@ -541,7 +542,7 @@ def test_apply_keeps_branch_after_pr_claim_if_finalization_fails(
     service._get_project = AsyncMock(return_value=project_row)
     service._require_pull_request_author = MagicMock()
 
-    async def claim(*args, **kwargs):  # type: ignore[no-untyped-def]
+    async def claim(*args, **_kwargs):  # type: ignore[no-untyped-def]
         request = args[1]
         assert request.source_branch in {branch.name for branch in git.list_branches(PROJECT_ID)}
         await db.commit()
@@ -625,3 +626,66 @@ def test_failed_review_creation_keeps_preexisting_branch(
     assert response.status_code == 503
     assert existing in {b.name for b in git.list_branches(PROJECT_ID)}
     pull_requests.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("method", "path"), [("PUT", DECISIONS), ("POST", f"{DECISIONS}/bulk")])
+@pytest.mark.usefixtures("project", "store")
+def test_decision_write_refuses_a_snapshot_that_moves_after_computation(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+    store: Session,
+    method: str,
+    path: str,
+) -> None:
+    from ontokit.api.routes.compare import _compute
+
+    client, _ = authed_client
+    listing = _listing(client)
+    if method == "PUT":
+        change = _item(listing, "es")["change_id"]
+        payload = {"decisions": [{"change_id": change, "decision": "accepted"}]}
+    else:
+        payload = {"filters": {"language": ["es"]}, "decision": "accepted"}
+
+    def compute(*args):  # type: ignore[no-untyped-def]
+        result = _compute(*args)
+        git.commit_changes(
+            project_id=PROJECT_ID,
+            ontology_content=DRAFT + b':Party rdfs:comment "Added during review" .',
+            filename="ontology.ttl",
+            message="Move draft during comparison",
+            branch_name="draft",
+        )
+        return result
+
+    with patch("ontokit.api.routes.compare._compute", side_effect=compute):
+        response = client.request(method, path, json={**_target(listing), **payload})
+
+    assert response.status_code == 409
+    assert list(store.scalars(select(CompareDecision))) == []
+
+
+@pytest.mark.usefixtures("project", "store")
+def test_apply_refuses_a_mark_rejected_during_materialization(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+    pull_requests: AsyncMock,
+) -> None:
+    from ontokit.api.routes.compare import _build_review
+
+    client, _ = authed_client
+    listing = _listing(client)
+    change = _item(listing, "es")["change_id"]
+    _decide(client, listing, [{"change_id": change, "decision": "accepted"}])
+
+    def build(*args):  # type: ignore[no-untyped-def]
+        content = _build_review(*args)
+        _decide(client, listing, [{"change_id": change, "decision": "rejected"}])
+        return content
+
+    with patch("ontokit.api.routes.compare._build_review", side_effect=build):
+        response = client.post(APPLY, json=_target(listing))
+
+    assert response.status_code == 409
+    pull_requests.assert_not_awaited()
+    assert [b.name for b in git.list_branches(PROJECT_ID)] == ["draft", "main"]

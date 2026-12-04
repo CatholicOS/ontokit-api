@@ -72,11 +72,13 @@ class CompareDecisionService:
 
     async def load(self, project_id: UUID, base_ref: str, head_ref: str) -> list[CompareDecision]:
         rows = await self._db.scalars(
-            select(CompareDecision).where(
+            select(CompareDecision)
+            .where(
                 CompareDecision.project_id == project_id,
                 CompareDecision.base_ref == base_ref,
                 CompareDecision.head_ref == head_ref,
             )
+            .execution_options(populate_existing=True)
         )
         return list(rows)
 
@@ -152,7 +154,7 @@ class CompareDecisionService:
 
         dialect = self._db.get_bind().dialect.name
         insert = pg_insert if dialect == "postgresql" else sqlite_insert
-        values = list(rows.values())
+        values = [rows[change_id] for change_id in sorted(rows)]
         for start in range(0, len(values), _UPSERT_CHUNK):
             statement = insert(CompareDecision).values(values[start : start + _UPSERT_CHUNK])
             excluded = statement.excluded

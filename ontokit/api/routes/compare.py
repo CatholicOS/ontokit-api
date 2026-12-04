@@ -34,7 +34,7 @@ from ontokit.schemas.compare import (
     StoredDecision,
 )
 from ontokit.schemas.pull_request import PRCreate
-from ontokit.services.branch_lock import pull_request_write_locks
+from ontokit.services.branch_lock import branch_write_locks, pull_request_write_locks
 from ontokit.services.commit_identity import resolve_commit_author
 from ontokit.services.compare_decision_service import (
     CompareDecisionService,
@@ -126,7 +126,6 @@ class _Comparison:
     base_sha: str
     head_sha: str
     items: list[CompareItemData]
-    role: str | None
     filename: str = ""
     base_is_branch: bool = False
 
@@ -138,9 +137,14 @@ async def _comparison(
     user: CurrentUser | None,
     base: str,
     head: str,
+    *,
+    require_editor: bool = False,
 ) -> _Comparison:
     """Check access, resolve both refs, and return the origin-tagged items."""
     project = await get_project_service(db).get(project_id, user)
+    role = project.user_role
+    if require_editor and role not in _EDITOR_ROLES:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Must be an editor or higher to review")
     if not project.source_file_path or not git.repository_exists(project_id):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Project has no ontology history")
     filename = project.git_ontology_path or os.path.basename(project.source_file_path)
@@ -179,7 +183,6 @@ async def _comparison(
         base_sha,
         head_sha,
         items,
-        getattr(project, "user_role", None),
         filename,
         base_is_branch,
     )
@@ -260,9 +263,9 @@ async def _decision_target(
     user: CurrentUser,
     request: BulkDecisionRequest | DecisionSetRequest | ApplyRequest,
 ) -> _Comparison:
-    comparison = await _comparison(project_id, db, git, user, request.base, request.head)
-    if comparison.role not in _EDITOR_ROLES:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Must be an editor or higher to review")
+    comparison = await _comparison(
+        project_id, db, git, user, request.base, request.head, require_editor=True
+    )
     seen = (request.base_sha, request.head_sha)
     if not (comparison.base_sha.startswith(seen[0]) and comparison.head_sha.startswith(seen[1])):
         raise HTTPException(
@@ -274,6 +277,29 @@ async def _decision_target(
             },
         )
     return comparison
+
+
+async def _require_current_refs(
+    git: GitRepositoryService,
+    project_id: UUID,
+    base: str,
+    head: str,
+    comparison: _Comparison,
+) -> None:
+    """Check the immutable comparison again while the write locks are held."""
+    try:
+        base_sha, head_sha, _ = await asyncio.to_thread(_resolve, git, project_id, base, head)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, "A reviewed ref no longer exists") from exc
+    if (base_sha, head_sha) != (comparison.base_sha, comparison.head_sha):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {
+                "message": "The compared refs moved; reload the comparison.",
+                "base_sha": base_sha,
+                "head_sha": head_sha,
+            },
+        )
 
 
 async def _store(
@@ -320,7 +346,9 @@ async def set_decisions(
         DecisionInput(entry.change_id, entry.decision, entry.edited_value, entry.comment)
         for entry in request.decisions
     ]
-    return await _store(project_id, db, user, request, comparison, inputs)
+    async with branch_write_locks(db, project_id, {request.base, request.head}):
+        await _require_current_refs(git, project_id, request.base, request.head, comparison)
+        return await _store(project_id, db, user, request, comparison, inputs)
 
 
 @router.post("/{project_id}/compare/decisions/bulk", response_model=DecisionSetResponse)
@@ -333,26 +361,29 @@ async def set_decisions_by_filter(
 ) -> DecisionSetResponse:
     """Set one decision on every change matching the filters, such as all Spanish labels."""
     comparison = await _decision_target(project_id, db, git, user, request)
-    marks = await CompareDecisionService(db).load(project_id, request.base, request.head)
-    items = CompareDecisionService.apply(
-        comparison.items, marks, comparison.base_sha, comparison.head_sha
-    )
-    wanted = request.filters
-    filters = CompareFilters(
-        change_type=wanted.change_type,
-        language=[value.lower() for value in wanted.language],
-        origin=wanted.origin,
-        entity_type=wanted.entity_type,
-        decision=wanted.decision,
-    )
-    inputs = [
-        DecisionInput(item.change_id, request.decision, None, request.comment)
-        for item in items
-        if filters.matches(item)
-    ]
-    if not inputs:
-        return DecisionSetResponse(updated=0)
-    return await _store(project_id, db, user, request, comparison, inputs)
+    async with branch_write_locks(db, project_id, {request.base, request.head}):
+        await _require_current_refs(git, project_id, request.base, request.head, comparison)
+        marks = await CompareDecisionService(db).load(project_id, request.base, request.head)
+        items = CompareDecisionService.apply(
+            comparison.items, marks, comparison.base_sha, comparison.head_sha
+        )
+        wanted = request.filters
+        filters = CompareFilters(
+            change_type=wanted.change_type,
+            language=[value.lower() for value in wanted.language],
+            origin=wanted.origin,
+            entity_type=wanted.entity_type,
+            decision=wanted.decision,
+        )
+        inputs = [
+            DecisionInput(item.change_id, request.decision, None, request.comment)
+            for item in items
+            if filters.matches(item)
+        ]
+        if not inputs:
+            await db.commit()
+            return DecisionSetResponse(updated=0)
+        return await _store(project_id, db, user, request, comparison, inputs)
 
 
 @router.get("/{project_id}/compare/decisions", response_model=DecisionListResponse)
@@ -486,16 +517,19 @@ async def apply_accepted_changes(
     )
     service = get_pull_request_service(db)
     async with pull_request_write_locks(db, project_id, {request.base, request.head, branch}):
-        try:
-            base_sha, head_sha, _ = await asyncio.to_thread(
-                _resolve, git, project_id, request.base, request.head
-            )
-        except ValueError as exc:
+        await _require_current_refs(git, project_id, request.base, request.head, comparison)
+        current_marks = await CompareDecisionService(db).load(
+            project_id, request.base, request.head
+        )
+        current_items = CompareDecisionService.apply(
+            comparison.items, current_marks, comparison.base_sha, comparison.head_sha
+        )
+        if [
+            i for i in current_items if i.decision and i.decision.decision == "accepted"
+        ] != accepted:
             raise HTTPException(
-                status.HTTP_409_CONFLICT, "A reviewed ref no longer exists"
-            ) from exc
-        if (base_sha, head_sha) != (comparison.base_sha, comparison.head_sha):
-            raise HTTPException(status.HTTP_409_CONFLICT, "The compared refs moved during apply")
+                status.HTTP_409_CONFLICT, "The accepted decisions changed during apply"
+            )
 
         created = False
         try:
