@@ -819,8 +819,8 @@ def apply_accepted(base: Graph, head: Graph, accepted: Sequence[CompareItem]) ->
 
     for item in accepted:
         if item.before is not None:
-            for triple in base_index.get(_statement(item, item.before), []):
-                _remove(result, triple)
+            for carrier in base_index.get(_statement(item, item.before), []):
+                _remove(result, carrier)
 
     fresh: dict[BNode, BNode] = {}
     for item in accepted:
