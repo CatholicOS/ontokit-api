@@ -1002,3 +1002,146 @@ def test_preview_and_bulk_cover_640_scoped_changes_and_count_shared_entities(
         "closure_applied": 0,
     }
     assert _listing(client, decision="accepted")["total"] == 640
+
+
+@pytest.mark.usefixtures("project", "store")
+def test_partial_move_cannot_overwrite_via_bulk_or_enter_an_apply(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+    store: Session,
+    pull_requests: AsyncMock,
+) -> None:
+    git.commit_changes(
+        project_id=PROJECT_ID,
+        ontology_content=ORIGINAL + b":Contract rdfs:subClassOf :Old . :New a owl:Class .",
+        filename="ontology.ttl",
+        message="Original hierarchy",
+        branch_name="main",
+    )
+    git.commit_changes(
+        project_id=PROJECT_ID,
+        ontology_content=DRAFT
+        + b":Contract rdfs:subClassOf :New . :Old a owl:Class . :New a owl:Class .",
+        filename="ontology.ttl",
+        message="Move Contract",
+        branch_name="draft",
+    )
+    client, _ = authed_client
+    listing = _listing(client)
+    added = next(item for item in listing["items"] if item["change_type"] == "parent_added")
+    removed = next(item for item in listing["items"] if item["change_type"] == "parent_removed")
+    french = _item(listing, "fr")
+    _decide(
+        client,
+        listing,
+        [{"change_id": item["change_id"], "decision": "accepted"} for item in (added, french)],
+    )
+    # Simulate a partial decision written by the legacy ledger.
+    store.query(CompareDecision).filter_by(change_id=removed["change_id"]).delete()
+    store.commit()
+    body = {
+        **_target(listing),
+        "filters": {"change_type": ["parent_removed"]},
+        "decision": "rejected",
+    }
+    preview = client.post(f"{DECISIONS}/preview", json=body).json()
+    assert (preview["will_change"], preview["will_overwrite"]) == (2, 1)
+    rejected = client.post(f"{DECISIONS}/bulk", json=body)
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"] == {"code": "count_mismatch", "will_overwrite": 1}
+    applied = client.post(APPLY, json=_target(listing))
+    assert applied.status_code == 201, applied.text
+    assert applied.json()["applied"] == 1
+    assert applied.json()["left_out"]["dependency_left_out"] == 1
+    pull_requests.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("project", "store")
+def test_closure_rolls_back_earlier_chunks_when_a_later_write_fails(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+    store: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy.sql.dml import Insert
+
+    git.commit_changes(
+        project_id=PROJECT_ID,
+        ontology_content=NEW_ENTITY_DRAFT,
+        filename="ontology.ttl",
+        message="New class",
+        branch_name="draft",
+    )
+    client, db = authed_client
+    listing = _listing(client)
+    label = next(item for item in listing["items"] if item["language"] == "es")
+    execute = db.execute.side_effect
+    writes = 0
+
+    def fail_second_chunk(statement, *args, **kwargs):  # type: ignore[no-untyped-def]
+        nonlocal writes
+        if isinstance(statement, Insert):
+            writes += 1
+            if writes == 2:
+                raise RuntimeError("Second write failed")
+        return execute(statement, *args, **kwargs)
+
+    monkeypatch.setattr("ontokit.services.compare_decision_service._UPSERT_CHUNK", 1)
+    db.execute.side_effect = fail_second_chunk
+    response = client.put(
+        DECISIONS,
+        json={
+            **_target(listing),
+            "decisions": [{"change_id": label["change_id"], "decision": "accepted"}],
+        },
+    )
+    assert response.status_code == 500
+    assert writes == 2
+    assert list(store.scalars(select(CompareDecision))) == []
+
+
+def test_compare_routes_check_project_access_before_resolving_refs_or_loading_marks(
+    authed_client: tuple[TestClient, AsyncMock],
+) -> None:
+    from uuid import uuid4
+
+    from ontokit.models.project import Project
+
+    client, db = authed_client
+    other = uuid4()
+    path = f"/api/v1/projects/{other}/compare"
+    private = Project(id=other, name="Private", owner_id="another-user", is_public=False)
+    private.members = []
+    params = {"base": "main", "head": "draft"}
+    change_id = "a" * 32
+    target = {**params, "base_sha": "b" * 40, "head_sha": "c" * 40}
+    routes = [
+        ("GET", "", None),
+        ("GET", "/tree", None),
+        ("GET", "/locate", None),
+        ("GET", "/next", None),
+        ("GET", "/decisions", None),
+        (
+            "POST",
+            "/decisions/preview",
+            {**target, "change_ids": [change_id], "decision": "accepted"},
+        ),
+        ("POST", "/decisions/bulk", {**target, "filters": {}, "decision": "accepted"}),
+        (
+            "PUT",
+            "/decisions",
+            {**target, "decisions": [{"change_id": change_id, "decision": "accepted"}]},
+        ),
+        ("POST", "/revise", {**target, "change_id": change_id}),
+        ("POST", "/apply", target),
+    ]
+    with (
+        patch("ontokit.services.project_service.ProjectService._get_project", return_value=private),
+        patch("ontokit.api.routes.compare._resolve") as resolve,
+    ):
+        for method, suffix, body in routes:
+            query = {**params, "entity": "urn:test:Entity"} if suffix == "/locate" else params
+            response = client.request(method, path + suffix, params=query, json=body)
+            assert response.status_code == 403, (suffix, response.text)
+        resolve.assert_not_called()
+    db.scalars.assert_not_awaited()

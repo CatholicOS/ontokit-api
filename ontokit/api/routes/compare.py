@@ -636,10 +636,13 @@ async def _store(
             inputs=list(plan.inputs.values()),
             user_id=user.id,
         )
+        await db.commit()
     except DecisionError as exc:
         await db.rollback()
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
-    await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
     return DecisionSetResponse(updated=updated, closure_applied=len(plan.closure))
 
 
@@ -812,7 +815,18 @@ async def set_decisions_by_filter(
             comment=request.comment,
         )
         plan = _decision_plan(items, comparison.hierarchy, inputs)
-        if request.overwrite and request.expected_count != plan.will_overwrite:
+        move_overwrites = {
+            current_decision(item)
+            for item in plan.closure
+            if item.change_id in comparison.hierarchy.move_changes
+            and current_decision(item) in ("accepted", "rejected")
+        }
+        if (
+            request.overwrite
+            and request.expected_count != plan.will_overwrite
+            or move_overwrites
+            and (not request.overwrite or not move_overwrites.issubset(request.filters.decision))
+        ):
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
                 {"code": "count_mismatch", "will_overwrite": plan.will_overwrite},
@@ -947,7 +961,7 @@ def _apply_response(
 
 
 def _eligible_acceptances(
-    items: list[CompareItemData], marks: list[CompareDecision]
+    items: list[CompareItemData], marks: list[CompareDecision], hierarchy: CompareHierarchy
 ) -> tuple[list[CompareItemData], ApplyLeftOut]:
     accepted = {
         item.change_id: item
@@ -974,6 +988,14 @@ def _eligible_acceptances(
     for item in accepted.values():
         for dependency in item.depends_on_ids:
             dependents[dependency].append(item.change_id)
+    # Treat each move as one apply unit, including marks predating move closure.
+    for move in hierarchy.moves.values():
+        first, *rest = move.change_ids
+        for peer in rest:
+            if first in accepted:
+                dependents[peer].append(first)
+            if peer in accepted:
+                dependents[first].append(peer)
     missing = sorted(dependents.keys() - accepted.keys())
     queue = deque(missing)
     while queue:
@@ -1024,7 +1046,7 @@ async def apply_accepted_changes(
     items = CompareDecisionService.apply(
         comparison.items, marks, comparison.base_sha, comparison.head_sha
     )
-    accepted, left_out = _eligible_acceptances(items, marks)
+    accepted, left_out = _eligible_acceptances(items, marks, comparison.hierarchy)
 
     snapshot = _decision_snapshot(comparison, marks)
     new_branch = f"review/{_slug(request.head)}-{uuid4().hex[:8]}"

@@ -345,7 +345,6 @@ class CompareDecisionService:
                         "edited_value": excluded.edited_value,
                         "comment": excluded.comment,
                         "dependency_fingerprint": excluded.dependency_fingerprint,
-                        "superseded_by": None,
                         "base_sha": excluded.base_sha,
                         "head_sha": excluded.head_sha,
                         "user_id": excluded.user_id,
