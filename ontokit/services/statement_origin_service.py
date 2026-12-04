@@ -70,8 +70,8 @@ def collect_translation_digests(graph: Graph, result: CompareResult) -> None:
             continue
         digests = annotations.get((item.entity.iri, item.property, after.language, after.value))
         if digests and len(digests) == 1:
-            (digest,) = digests
-            result.translation_digests[item.change_id] = digest
+            (digest_text,) = digests
+            result.translation_digests[item.change_id] = digest_text
 
 
 def _item_statement(item: CompareItem) -> tuple[str, str] | None:

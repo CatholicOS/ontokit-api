@@ -281,7 +281,7 @@ class _Canonicalizer:
     def _list_members(self, node: BNode) -> list[Node] | None:
         """Return the members of a well-formed RDF list, or None."""
         members: list[Node] = []
-        seen: set[Node] = set()
+        seen: set[BNode] = set()
         current: Node = node
         while current != RDF.nil:
             if not isinstance(current, BNode) or current in seen:
@@ -583,9 +583,9 @@ def compare_graphs(base: Graph, head: Graph, *, max_changes: int | None = None) 
     changed_slots = {statement.slot(): 0 for statement in added}
     if changed_slots:
         for statement in head_statements:
-            slot = statement.slot()
-            if slot in changed_slots:
-                changed_slots[slot] += 1
+            typed_slot = statement.slot()
+            if typed_slot in changed_slots:
+                changed_slots[typed_slot] += 1
     return CompareResult(
         items=items,
         added_entities=added_entities,
