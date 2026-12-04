@@ -179,3 +179,67 @@ async def test_review_applies_only_accepted_changes_as_a_pull_request(project_id
         )
     assert pull_request is not None
     assert (pull_request.source_branch, pull_request.target_branch) == (result["branch"], "main")
+
+
+@pytest.mark.asyncio
+async def test_concurrent_decisions_and_apply_never_ship_a_rejected_change(
+    project_id: UUID,
+) -> None:
+    """Overlapping writers in opposite ID order, then a reject racing the apply."""
+    import asyncio
+
+    transport = httpx.ASGITransport(app=main.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        draft = (
+            await client.post(
+                f"/api/v1/projects/{project_id}/drafts",
+                files={"file": ("enriched.ttl", ENRICHED)},
+                data={"name": "race"},
+            )
+        ).json()
+        listing = (await client.get(draft["compare_url"])).json()
+        target = {
+            "base": "main",
+            "head": draft["branch"],
+            "base_sha": listing["base_sha"],
+            "head_sha": listing["head_sha"],
+        }
+        ids = sorted(i["change_id"] for i in listing["items"])
+        url = f"/api/v1/projects/{project_id}/compare/decisions"
+
+        async def mark(order: list[str], decision: str) -> httpx.Response:
+            body = {**target, "decisions": [{"change_id": c, "decision": decision} for c in order]}
+            return await client.put(url, json=body)
+
+        writes = await asyncio.gather(
+            *(mark(ids if n % 2 else ids[::-1], "accepted") for n in range(8))
+        )
+        assert [w.status_code for w in writes] == [200] * 8, [w.text for w in writes]
+
+        victim = next(i for i in listing["items"] if (i["after"] or {}).get("value") == "Parte")
+        applied, rejected = await asyncio.gather(
+            client.post(f"/api/v1/projects/{project_id}/compare/apply", json=target),
+            mark([victim["change_id"]], "rejected"),
+        )
+        assert rejected.status_code == 200, rejected.text
+        # The apply either finished before the reject or refused the changed acceptance.
+        assert applied.status_code in (201, 409), applied.text
+        if applied.status_code == 201:
+            result = applied.json()
+            review = (
+                await client.get(
+                    f"/api/v1/projects/{project_id}/compare",
+                    params={"base": "main", "head": result["branch"]},
+                )
+            ).json()
+            shipped = {(i["change_type"], (i["after"] or {}).get("value")) for i in review["items"]}
+            assert result["applied"] in (len(ids), len(ids) - 1)
+            assert (("label_added", "Parte") in shipped) == (result["applied"] == len(ids))
+
+        stored = (
+            await client.get(url, params={"base": "main", "head": draft["branch"], "limit": 500})
+        ).json()
+    assert len(stored["items"]) == len(ids)
+    by_id = {m["change_id"]: m["decision"] for m in stored["items"]}
+    assert by_id[victim["change_id"]] == "rejected"
+    assert set(by_id.values()) == {"accepted", "rejected"}
