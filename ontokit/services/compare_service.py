@@ -317,7 +317,9 @@ class CompareFilters:
         move_kind = self.hierarchy.move_changes.get(item.change_id)
         if move_kind is not None:
             move = self.hierarchy.moves[move_kind, iri]
-            return any((move_kind, parent) in scope for parent in move.old_parents)
+            return (move_kind, iri) in scope or any(
+                (move_kind, parent) in scope for parent in move.old_parents
+            )
         kind = "property" if item.entity.type in _PROPERTY_TYPES else item.entity.type
         if kind == "class":
             return ("class", iri) in scope

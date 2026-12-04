@@ -301,8 +301,14 @@ class CompareUnplacedCounts(BaseModel):
 
 
 class CompareTreeCounts(CompareUnplacedCounts):
+    accepted: int
+    rejected: int
+    ai: int
     self_matching: int
     self_undecided: int
+    self_accepted: int
+    self_rejected: int
+    self_ai: int
 
 
 class CompareTreeNode(BaseModel):

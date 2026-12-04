@@ -32,7 +32,7 @@ def test_pruned_roots_count_distinct_descendants_and_keep_decided_rows() -> None
     assert (root.counts.matching, root.counts.undecided) == (3, 0)
 
 
-def test_move_ghost_holds_both_parent_changes_and_removed_row_uses_base() -> None:
+def test_moved_row_counts_its_move_and_removed_row_uses_base() -> None:
     common = ':Design a owl:Class ; rdfs:label "Industrial Design" . :Patent a owl:Class ; rdfs:label "Patent Law" .'
     base = graph(
         common
@@ -49,9 +49,9 @@ def test_move_ghost_holds_both_parent_changes_and_removed_row_uses_base() -> Non
     moved, removed = tree.level(NS + "Patent")
     assert ghost.status == "moved_from"
     assert ghost.moved_to == [NS + "Patent"]
-    assert ghost.counts.self_matching == 2 and not ghost.has_children
+    assert ghost.counts.self_matching == 0 and not ghost.has_children
     assert moved.status == "moved" and moved.moved_from == [NS + "Design"]
-    assert moved.counts.self_matching == 1
+    assert moved.counts.self_matching == 2
     assert removed.status == "removed" and removed.counts.matching == 2
     assert tree.structure.locate(NS + "Child") == [
         [NS + "Patent", NS + "Child"],
@@ -60,6 +60,118 @@ def test_move_ghost_holds_both_parent_changes_and_removed_row_uses_base() -> Non
     active_move, path = tree.step(None, "next")
     assert active_move is not None and active_move.change_type == "parent_added"
     assert path == [NS + "Design", NS + "Child"]
+
+
+def test_pure_move_is_visible_at_both_parents_and_counted_once() -> None:
+    common = """
+        :Old rdfs:subClassOf :Root .
+        :New rdfs:subClassOf :Root .
+        :Other rdfs:subClassOf :Root .
+    """
+    base = graph(common + ":Moved rdfs:subClassOf :Old .")
+    head = graph(common + ":Moved rdfs:subClassOf :New, :Other .")
+    result = compare_graphs(base, head)
+    filters = CompareFilters(change_type=["parent_added"], origin=["ai"])
+    items = [replace(item, origin="ai", decision=DecisionMark("rejected")) for item in result.items]
+    tree = ReviewTree(result.hierarchy, items, "class", filters)
+    (root,) = tree.level(None)
+    (moved,) = tree.level(NS + "New")
+    (also_moved,) = tree.level(NS + "Other")
+    (ghost,) = tree.level(NS + "Old")
+    assert moved == also_moved
+    assert (moved.status, ghost.status) == ("moved", "moved_from")
+    assert (moved.counts.self_matching, moved.counts.self_rejected, moved.counts.self_ai) == (
+        1,
+        1,
+        1,
+    )
+    assert ghost.counts.matching == 0
+    assert (root.counts.matching, root.counts.rejected, root.counts.ai) == (1, 1, 1)
+    assert [
+        (row.iri, row.counts.matching, row.has_children) for row in tree.level(NS + "Root")
+    ] == [
+        (NS + "New", 1, True),
+        (NS + "Old", 0, True),
+        (NS + "Other", 1, True),
+    ]
+    assert (
+        ReviewTree(result.hierarchy, items, "class", CompareFilters(decision=["accepted"])).level(
+            None
+        )
+        == []
+    )
+
+
+def test_counts_use_filtered_current_marks_and_both_ai_origins() -> None:
+    base = graph(":Child rdfs:subClassOf :Root .")
+    head = base + graph("""
+        :Root rdfs:label "Root" .
+        :Child rdfs:label "Child" ;
+            rdfs:comment "accepted", "rejected", "pending", "stale", "superseded" .
+    """)
+    result = compare_graphs(base, head)
+    marks = {
+        "accepted": ("ai_edited", DecisionMark("accepted")),
+        "rejected": ("ai", DecisionMark("rejected")),
+        "pending": ("human", DecisionMark("pending")),
+        "stale": ("ai", DecisionMark("accepted", state="stale")),
+        "superseded": ("human", DecisionMark("rejected", state="superseded")),
+    }
+    items = []
+    for item in result.items:
+        assert item.after is not None
+        origin, decision = marks.get(item.after.value, ("human", None))
+        items.append(replace(item, origin=origin, decision=decision))
+
+    tree = ReviewTree(result.hierarchy, items, "class", CompareFilters())
+    (root,) = tree.level(None)
+    assert root.counts.model_dump() == {
+        "matching": 7,
+        "undecided": 3,
+        "accepted": 1,
+        "rejected": 1,
+        "ai": 3,
+        "self_matching": 1,
+        "self_undecided": 1,
+        "self_accepted": 0,
+        "self_rejected": 0,
+        "self_ai": 0,
+    }
+    filters = CompareFilters(origin=["ai", "ai_edited"], decision=["accepted", "needs_renewal"])
+    (child,) = ReviewTree(result.hierarchy, items, "class", filters).level(NS + "Root")
+    assert child.counts.model_dump() == {
+        "matching": 2,
+        "undecided": 0,
+        "accepted": 1,
+        "rejected": 0,
+        "ai": 2,
+        "self_matching": 2,
+        "self_undecided": 0,
+        "self_accepted": 1,
+        "self_rejected": 0,
+        "self_ai": 2,
+    }
+
+
+def test_partially_marked_move_counts_as_one_undecided_unit() -> None:
+    result = compare_graphs(
+        graph(":Moved rdfs:subClassOf :Old ."),
+        graph(":Moved rdfs:subClassOf :New ."),
+    )
+    items = [
+        replace(item, decision=DecisionMark("accepted"), origin="ai")
+        if item.change_type == "parent_removed"
+        else item
+        for item in result.items
+    ]
+    human = ReviewTree(result.hierarchy, items, "class", CompareFilters(origin=["human"]))
+    all_origins = ReviewTree(result.hierarchy, items, "class", CompareFilters())
+    (moved,) = human.level(NS + "New")
+    (moved_unfiltered,) = all_origins.level(NS + "New")
+    assert moved.counts.self_matching == moved.counts.self_undecided == 1
+    assert moved.counts.self_accepted == moved.counts.self_rejected == 0
+    assert moved.counts.self_ai == 0
+    assert moved_unfiltered.counts.self_ai == moved_unfiltered.counts.self_undecided == 1
 
 
 def test_properties_and_anonymous_axioms_use_their_own_placement() -> None:
@@ -151,5 +263,16 @@ def test_subtree_filter_does_not_show_ghost_at_other_removed_parent() -> None:
     (root,) = tree.level(None)
     assert root.iri == NS + "B"
     (ghost,) = tree.level(NS + "B")
-    assert ghost.counts.matching == 3
+    assert ghost.status == "moved_from"
+    assert ghost.counts.matching == 0
     assert tree.step(None, "next")[1] == [NS + "B", NS + "Moved"]
+
+    new_scope = CompareFilters(subtree=NS + "C", hierarchy=result.hierarchy)
+    tree = ReviewTree(result.hierarchy, result.items, "class", new_scope)
+    (root,) = tree.level(None)
+    assert root.iri == NS + "C"
+    assert root.counts.matching == 1
+    (moved,) = tree.level(NS + "C")
+    assert moved.status == "moved"
+    assert moved.counts.self_undecided == 1
+    assert tree.step(None, "next")[1] == [NS + "C", NS + "Moved"]

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-from collections import Counter, OrderedDict, defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from threading import Lock
+from typing import Literal
 
 from ontokit.schemas.compare import (
     CompareTreeCounts,
@@ -26,6 +27,45 @@ from ontokit.services.compare_service import (
 
 # (IRI, is ghost). The same IRI can be both a real row and a terminal move ghost.
 _Placement = tuple[str, bool]
+_DecisionBucket = Literal["undecided", "accepted", "rejected"]
+
+
+def _decision_bucket(item: CompareItem) -> _DecisionBucket | None:
+    if is_undecided(item):
+        return "undecided"
+    mark = item.decision
+    if mark is not None and mark.state == "current":
+        if mark.decision == "accepted":
+            return "accepted"
+        if mark.decision == "rejected":
+            return "rejected"
+    return None
+
+
+@dataclass(slots=True)
+class _Counts:
+    matching: int = 0
+    undecided: int = 0
+    accepted: int = 0
+    rejected: int = 0
+    ai: int = 0
+
+    def record(self, decision: _DecisionBucket | None, ai: bool) -> None:
+        self.matching += 1
+        self.undecided += decision == "undecided"
+        self.accepted += decision == "accepted"
+        self.rejected += decision == "rejected"
+        self.ai += ai
+
+    def update(self, other: _Counts) -> None:
+        self.matching += other.matching
+        self.undecided += other.undecided
+        self.accepted += other.accepted
+        self.rejected += other.rejected
+        self.ai += other.ai
+
+
+_ZERO_COUNTS = _Counts()
 
 
 class ReviewHierarchy:
@@ -58,15 +98,15 @@ class ReviewHierarchy:
         ghosts: dict[str, list[str]] = defaultdict(list)
         for iri, move in self.moves.items():
             for parent in move.old_parents:
-                if self.allows_ghost_at(parent):
+                if self.in_scope(parent):
                     ghosts[parent].append(iri)
         self.ghosts = ghosts
 
     def sort_key(self, iri: str) -> tuple[str, str]:
         return self.nodes[iri].entity.label.casefold(), iri
 
-    def allows_ghost_at(self, parent: str) -> bool:
-        return self._scope is None or parent in self._scope
+    def in_scope(self, iri: str) -> bool:
+        return self._scope is None or iri in self._scope
 
     def _allows_edge(self, parent: str, child: str) -> bool:
         return (
@@ -176,10 +216,16 @@ class ReviewTree:
     ) -> None:
         self.structure = ReviewHierarchy(hierarchy, kind, filters)
         self._items: dict[_Placement, list[CompareItem]] = defaultdict(list)
-        self._matching: Counter[_Placement] = Counter()
-        self._undecided: Counter[_Placement] = Counter()
+        self._own_counts: dict[str, _Counts] = defaultdict(_Counts)
         self._matching_ids: set[str] = set()
-        self._totals: dict[str, tuple[int, int]] = {}
+        self._totals: dict[str, _Counts] = {}
+        # Keep Next's old path where it exists in scope. A head-only scope
+        # navigates the same changes through the moved row.
+        move_placements = {
+            iri: (iri, any(self.structure.in_scope(parent) for parent in move.old_parents))
+            for iri, move in self.structure.moves.items()
+        }
+        matching_moves: dict[str, bool] = {}
         unplaced = undecided_unplaced = 0
 
         for item in items:
@@ -191,12 +237,15 @@ class ReviewTree:
                 move_kind == kind
                 or (move_kind is None and item.entity.type in (None, node.entity.type))
             ):
-                key = (iri, move_kind is not None)
+                key = (iri, False) if move_kind is None else move_placements[iri]
                 self._items[key].append(item)
                 if matches:
                     self._matching_ids.add(item.change_id)
-                    self._matching[key] += 1
-                    self._undecided[key] += is_undecided(item)
+                    ai = item.origin in ("ai", "ai_edited")
+                    if move_kind is None:
+                        self._own_counts[iri].record(_decision_bucket(item), ai)
+                    else:
+                        matching_moves[iri] = matching_moves.get(iri, False) or ai
             elif (
                 matches
                 and item.entity.type in (None, "axiom")
@@ -207,19 +256,30 @@ class ReviewTree:
                 undecided_unplaced += is_undecided(item)
 
         self.unplaced = CompareUnplacedCounts(matching=unplaced, undecided=undecided_unplaced)
+        self._matching_moves = matching_moves.keys()
+        for iri, ai in matching_moves.items():
+            if self.structure.in_scope(iri):
+                move_ids = set(self.structure.moves[iri].change_ids)
+                decisions = {
+                    _decision_bucket(item)
+                    for item in self._items[move_placements[iri]]
+                    if item.change_id in move_ids
+                }
+                # A legacy partial mark still needs a decision on its unmarked half.
+                decision: _DecisionBucket | None = "undecided" if "undecided" in decisions else None
+                if len(decisions) == 1:
+                    decision = decisions.pop()
+                self._own_counts[iri].record(decision, ai)
         self._visible = self._matching_ancestors()
 
     def _matching_ancestors(self) -> set[str]:
-        pending: list[str] = []
-        for iri, ghost in self._matching:
-            if ghost:
-                pending.extend(
-                    parent
-                    for parent in self.structure.moves[iri].old_parents
-                    if self.structure.allows_ghost_at(parent)
-                )
-            else:
-                pending.append(iri)
+        pending = list(self._own_counts)
+        for iri in self._matching_moves:
+            pending.extend(
+                parent
+                for parent in self.structure.moves[iri].old_parents
+                if self.structure.in_scope(parent)
+            )
         visible: set[str] = set()
         while pending:
             iri = pending.pop()
@@ -230,28 +290,26 @@ class ReviewTree:
 
     def _is_visible(self, placement: _Placement) -> bool:
         iri, ghost = placement
-        return placement in self._matching if ghost else iri in self._visible
+        return iri in self._matching_moves if ghost else iri in self._visible
 
-    def _subtree_counts(self, iri: str) -> tuple[int, int]:
+    def _subtree_counts(self, iri: str) -> _Counts:
         cached = self._totals.get(iri)
         if cached is not None:
             return cached
-        seen: set[_Placement] = set()
-        pending = [(iri, False)]
-        matching = undecided = 0
+        seen: set[str] = set()
+        pending = [iri]
+        totals = _Counts()
         while pending:
-            placement = pending.pop()
-            if placement in seen or not self._is_visible(placement):
+            node = pending.pop()
+            if node in seen or node not in self._visible:
                 continue
-            seen.add(placement)
-            matching += self._matching[placement]
-            undecided += self._undecided[placement]
-            node, ghost = placement
-            if not ghost:
-                pending.extend((child, False) for child in self.structure.children(node))
-                pending.extend((child, True) for child in self.structure.ghosts.get(node, ()))
-        self._totals[iri] = (matching, undecided)
-        return matching, undecided
+            seen.add(node)
+            own_counts = self._own_counts.get(node)
+            if own_counts is not None:
+                totals.update(own_counts)
+            pending.extend(self.structure.children(node))
+        self._totals[iri] = totals
+        return totals
 
     def _status(self, iri: str, ghost: bool) -> ReviewNodeStatus:
         node = self.structure.nodes[iri]
@@ -272,11 +330,8 @@ class ReviewTree:
                 continue
             iri, ghost = placement
             entity = self.structure.nodes[iri].entity
-            self_matching = self._matching[placement]
-            self_undecided = self._undecided[placement]
-            matching, undecided = (
-                (self_matching, self_undecided) if ghost else self._subtree_counts(iri)
-            )
+            own_counts = _ZERO_COUNTS if ghost else self._own_counts.get(iri, _ZERO_COUNTS)
+            totals = _ZERO_COUNTS if ghost else self._subtree_counts(iri)
             move = self.structure.moves.get(iri)
             nodes.append(
                 CompareTreeNode(
@@ -290,15 +345,21 @@ class ReviewTree:
                     and (
                         any(child in self._visible for child in self.structure.children(iri))
                         or any(
-                            (child, True) in self._matching
+                            child in self._matching_moves
                             for child in self.structure.ghosts.get(iri, ())
                         )
                     ),
                     counts=CompareTreeCounts(
-                        matching=matching,
-                        undecided=undecided,
-                        self_matching=self_matching,
-                        self_undecided=self_undecided,
+                        matching=totals.matching,
+                        undecided=totals.undecided,
+                        accepted=totals.accepted,
+                        rejected=totals.rejected,
+                        ai=totals.ai,
+                        self_matching=own_counts.matching,
+                        self_undecided=own_counts.undecided,
+                        self_accepted=own_counts.accepted,
+                        self_rejected=own_counts.rejected,
+                        self_ai=own_counts.ai,
                     ),
                 )
             )

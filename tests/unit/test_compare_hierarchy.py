@@ -37,7 +37,7 @@ def test_removed_and_added_classes_use_their_respective_parents() -> None:
     assert hierarchy.descendants(NS + "Unknown") == set()
 
 
-def test_move_changes_belong_to_old_parent_and_label_only_to_new_parent() -> None:
+def test_subtree_filters_match_moves_at_either_placement() -> None:
     base = graph(':Child a owl:Class ; rdfs:subClassOf :Old ; rdfs:label "Before" .')
     head = graph(':Child a owl:Class ; rdfs:subClassOf :New ; rdfs:label "After" .')
     result = compare_graphs(base, head)
@@ -47,4 +47,8 @@ def test_move_changes_belong_to_old_parent_and_label_only_to_new_parent() -> Non
         "parent_added",
         "parent_removed",
     }
-    assert {item.change_type for item in result.items if new.matches(item)} == {"label_changed"}
+    assert {item.change_type for item in result.items if new.matches(item)} == {
+        "parent_added",
+        "parent_removed",
+        "label_changed",
+    }

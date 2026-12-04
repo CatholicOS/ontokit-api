@@ -434,7 +434,16 @@ def test_review_tree_counts_follow_the_compare_ledger_revision(
     def apply_states(items: list[CompareItem], *_refs: object) -> list[CompareItem]:
         if revision == 1:
             return items
-        return [replace(item, decision=DecisionMark("accepted")) for item in items]
+        return [
+            replace(
+                item,
+                decision=DecisionMark(
+                    "accepted" if item.change_type == "entity_added" else "rejected"
+                ),
+                origin="ai_edited" if item.change_type == "label_added" else item.origin,
+            )
+            for item in items
+        ]
 
     params = {"base": "main", "head": "draft", "entity": "http://example.org/onto#Lease"}
     with (
@@ -460,7 +469,18 @@ def test_review_tree_counts_follow_the_compare_ledger_revision(
         updated = client.get(f"{URL}/tree", params=params)
         assert updated.status_code == 200, updated.text
         counts = updated.json()["nodes"][0]["counts"]
-        assert (counts["matching"], counts["undecided"]) == (3, 0)
+        assert counts == {
+            "matching": 3,
+            "undecided": 0,
+            "accepted": 1,
+            "rejected": 2,
+            "ai": 1,
+            "self_matching": 0,
+            "self_undecided": 0,
+            "self_accepted": 0,
+            "self_rejected": 0,
+            "self_ai": 0,
+        }
         assert overlay.await_count == 2
 
 
