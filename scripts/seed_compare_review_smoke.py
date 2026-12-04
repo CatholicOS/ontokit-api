@@ -39,6 +39,10 @@ ex:Fungus a owl:Class ; rdfs:subClassOf ex:Root ; rdfs:label "Fungus" .
 )
 # Dog moves under Plant (pure move). Moss is removed. Cat is added. Animal's
 # label changes, Plant gains a Spanish label, and Cat gets an AI definition.
+# Orphan case: Reptile is a draft-added class under Animal. Gecko and Iguana
+# are draft-added children whose only parent is Reptile, so rejecting Reptile
+# orphans them. Basilisk also has the surviving parent Fungus, so it is not an
+# orphan; the preview lists Gecko and Iguana only.
 DRAFT = (
     PREFIXES
     + """
@@ -50,6 +54,10 @@ ex:Fern a owl:Class ; rdfs:subClassOf ex:Plant ; rdfs:label "Fern" .
 ex:Fungus a owl:Class ; rdfs:subClassOf ex:Root ; rdfs:label "Fungus" .
 ex:Cat a owl:Class ; rdfs:subClassOf ex:Animal ; rdfs:label "Cat" ;
     rdfs:comment "A small domesticated feline." .
+ex:Reptile a owl:Class ; rdfs:subClassOf ex:Animal ; rdfs:label "Reptile" .
+ex:Gecko a owl:Class ; rdfs:subClassOf ex:Reptile ; rdfs:label "Gecko" .
+ex:Iguana a owl:Class ; rdfs:subClassOf ex:Reptile ; rdfs:label "Iguana" .
+ex:Basilisk a owl:Class ; rdfs:subClassOf ex:Reptile, ex:Fungus ; rdfs:label "Basilisk" .
 """
 )
 
