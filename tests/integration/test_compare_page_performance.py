@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from statistics import median
 from time import perf_counter
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -17,6 +17,7 @@ from sqlalchemy import delete, event, insert, update
 
 from ontokit import main
 from ontokit.api.routes import compare
+from ontokit.core.auth import CurrentUser, get_current_user
 from ontokit.core.config import settings
 from ontokit.core.database import async_session_maker, engine
 from ontokit.git.bare_repository import BareGitRepositoryService
@@ -198,6 +199,9 @@ async def test_populated_compare_page_budget(
 
             if scale == 5_000:
                 await _check_review_route_budgets(client, url, scale, queries, hydrated)
+                await _check_orphan_preview_budget(
+                    client, url, project_id, git, hierarchy, queries, monkeypatch
+                )
 
             # Writes from a separate transaction must invalidate the same warm
             # overlay, including callers that bypass the HTTP write routes.
@@ -255,6 +259,7 @@ async def _check_review_route_budgets(
         "accepted": scale // 8,
         "rejected": scale // 2 - scale // 8,
         "ai": scale,
+        "needs_parent": 0,
     }
     for name, endpoint, extra, hydration_limit in (
         ("tree roots", "tree", {}, 0),
@@ -293,3 +298,57 @@ async def _check_review_route_budgets(
         print(f"{name} first={review_times[0]:.3f}s warm_median={warm_median:.3f}s", flush=True)
         assert review_times[0] < 3.0
         assert warm_median < 0.15
+
+
+async def _check_orphan_preview_budget(
+    client: httpx.AsyncClient,
+    url: str,
+    project_id: UUID,
+    git: BareGitRepositoryService,
+    hierarchy: str,
+    queries: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent = "http://example.test/AddedParent"
+    draft = hierarchy + f"<{parent}> a owl:Class ; rdfs:subClassOf <{ROOT}> .\n"
+    draft += "".join(
+        f"<http://example.test/Child{i:03}> a owl:Class ; rdfs:subClassOf <{parent}> .\n"
+        for i in range(200)
+    )
+    draft += "".join(f'<{ROOT}> <{PREDICATE}> "Note {i}" .\n' for i in range(4598))
+    branch = "orphan-preview"
+    git.create_branch(project_id, branch, "main")
+    git.commit_changes(
+        project_id, draft.encode(), "ontology.ttl", "Add subtree", branch_name=branch
+    )
+    base_sha, head_sha, _, _ = compare._resolve(git, project_id, "main", branch)
+    result = compare._compute(git, project_id, "ontology.ttl", base_sha, head_sha)
+    assert len(result.items) == 5_000
+    compare_cache.clear()
+    monkeypatch.setitem(
+        main.app.dependency_overrides, get_current_user, lambda: CurrentUser(id="bench")
+    )
+    body = {
+        "base": "main",
+        "head": branch,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "decision": "rejected",
+        "filters": {"entity": [parent], "change_type": ["entity_added"]},
+    }
+    times = []
+    for _ in range(6):
+        queries.clear()
+        start = perf_counter()
+        response = await client.post(f"{url}/decisions/preview", json=body)
+        times.append(perf_counter() - start)
+        assert response.status_code == 200, response.text
+        assert len(queries) <= 10
+        preview = response.json()
+        assert preview["will_change"] == 202
+        assert len(preview["orphans"]) == 200
+        assert all(orphan["suggested_parents"][0]["iri"] == ROOT for orphan in preview["orphans"])
+    warm_median = median(times[1:])
+    print(f"orphan preview first={times[0]:.3f}s warm_median={warm_median:.3f}s", flush=True)
+    assert times[0] < 3.0
+    assert warm_median < 0.15

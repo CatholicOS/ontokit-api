@@ -67,6 +67,7 @@ type CompareItem = {
   depends_on_ids: string[]
   decision: Mark | null
   supersedes: Supersedes | null
+  needs_parent: boolean
 }
 ```
 
@@ -110,6 +111,8 @@ type TreeResponse = {
       self_accepted: number
       self_rejected: number
       self_ai: number
+      needs_parent: number
+      self_needs_parent: number
     }
   }[]
   unplaced?: { matching: number; undecided: number }
@@ -121,6 +124,8 @@ The 200 response returns one level sorted by case-insensitive label, with IRI as
 A row appears if its subtree has matching items or a matching move ghost. Subtree counts include each change once even when multiple paths reach it. The `self_*` counts cover that row alone. `accepted` and `rejected` count current decisions. `undecided` includes unmarked items and current pending decisions. Stale and superseded marks can contribute to `matching` without contributing to a decision count. `ai` counts matching units with origin `ai` or `ai_edited`, independently of decision state.
 
 When any structural item in a move matches, the effective row has status `moved` at its in-scope head placements, and a terminal `moved_from` ghost appears at each in-scope old parent. The ghost has zero counts. The tree counts the whole move as one decision unit on the effective row and once per ancestor subtree, including when the ancestor reaches several head placements. A move counts as accepted or rejected when all members have that current decision, and as undecided when any member is unmarked or current pending. A move contributes one to `ai` when any matching member has AI origin. `moved_from` contains old parent IRIs on the effective row, and `moved_to` contains new parent IRIs on the ghost. Both fields default to empty arrays on other rows.
+
+`needs_parent` counts distinct flagged classes with a matching item in the subtree. `self_needs_parent` is 1 for a flagged matching class row and 0 otherwise. Move ghosts and property rows have zero for both counts.
 
 A known parent with no matching children returns an empty `nodes` array. A parent absent from the chosen hierarchy returns 404.
 
@@ -147,6 +152,15 @@ Body `{base, head, base_sha, head_sha, decision, change_ids?, filters?, overwrit
 ```ts
 type AffectedMark = { change_id: string; iri: string; current_decision: Decision | null }
 type ClosureMark = AffectedMark & { label: string }
+type Orphan = {
+  iri: string
+  label: string
+  change_ids: string[]
+  added_in_draft: boolean
+  descendant_count: number
+  surviving_parents: string[]
+  suggested_parents: { iri: string; label: string; reason: string }[]
+}
 type PreviewResponse = {
   will_change: number
   will_overwrite: number
@@ -154,24 +168,43 @@ type PreviewResponse = {
   reverses_rejections: ClosureMark[]
   overrides_acceptances: AffectedMark[]
   multi_parent_entities: number
+  orphans: Orphan[]
 }
 ```
 
-The 200 response describes the current plan and stores no marks. `will_change` counts all planned writes including closure. `will_overwrite` counts written marks previously accepted or rejected, including stale marks being replaced in the plan. `closure` lists items added to the write. `reverses_rejections` lists required rejected declarations for accept. `overrides_acceptances` lists accepted dependents affected by rejection, including edited acceptances. `current_decision` shows the stored decision or null when unmarked. `multi_parent_entities` counts distinct directly selected IRIs with more than one head parent.
+The 200 response describes the current plan and stores no marks. `will_change` counts all planned writes including closure. `will_overwrite` counts written marks previously accepted or rejected, including stale marks being replaced in the plan. `closure` lists items added to the write and preview-only incoming object-property assertions and `rdfs:seeAlso` links to rejected additions. Those incoming references retain their marks unless directly selected or rejected through their own subject. Apply still checks their declaration dependencies. `will_change`, `will_overwrite`, and `overrides_acceptances` count proposed writes only. `reverses_rejections` lists required rejected declarations for accept. `overrides_acceptances` lists accepted dependents affected by rejection, including edited acceptances. `current_decision` shows the stored decision or null when unmarked. `multi_parent_entities` counts distinct directly selected IRIs with more than one head parent.
+
+An orphan has no surviving named `rdfs:subClassOf` parent. Rejection preview keeps surviving base links and unrejected draft links. Rejecting a move as a unit restores its base placement. A class with another surviving parent, or a class whose declaration is itself rejected, is absent from `orphans`. Accept preview checks which base and accepted draft links would enter the pull request. Detection includes changes outside the selection filter.
+
+`change_ids` contains the live changes on the class in compare order. `added_in_draft` identifies an added declaration. `descendant_count` counts distinct named descendants in the draft hierarchy. `surviving_parents` is empty for every reported orphan. Suggestions list eligible parents of the rejected class first, ordered by IRI with reason `"parent of the rejected class"`, followed by eligible base parents of the orphan with reason `"parent in the base ontology"`. Duplicate suggestions appear once. An empty suggestion list requires an explicit replacement IRI.
 
 ## PUT /compare/decisions
 
-Body `{base, head, base_sha, head_sha, decisions, reverse_rejections?}`. `decisions` contains 1–500 entries of `{change_id, decision, edited_value?, comment?}`. The ID is 1–32 lowercase hex characters. Use `pending` to clear a decision. `comment` is nullable and at most 4,000 characters. `edited_value` is nullable and at most 10,000 characters. An edit requires `accepted` and an added or changed label, definition, or annotation literal. Language and datatype are retained.
+Body `{base, head, base_sha, head_sha, decisions, reverse_rejections?, orphan_policy?, orphan_parent?}`. `decisions` contains 1–500 entries of `{change_id, decision, edited_value?, comment?}`. The ID is 1–32 lowercase hex characters. Use `pending` to clear a decision. `comment` is nullable and at most 4,000 characters. `edited_value` is nullable and at most 10,000 characters. An edit requires `accepted` and an added or changed label, definition, or annotation literal. Language and datatype are retained.
 
-200 body `{updated, closure_applied}`. `updated` includes all writes, and `closure_applied` counts writes added by closure. `reverse_rejections` defaults to false. An explicit decision can renew a live stale mark. A superseded mark is historical and cannot be selected for a new mark.
+200 body `{updated: number, closure_applied: number, head_sha?: string}`. `updated` includes all writes, and `closure_applied` counts writes added by closure. `reverse_rejections` defaults to false. An explicit decision can renew a live stale mark. A superseded mark is historical and cannot be selected for a new mark.
 
 ## POST /compare/decisions/bulk
 
-Body `{base, head, base_sha, head_sha, filters, decision, comment?, overwrite?, expected_count?, reverse_rejections?}`. Use `filters: {}` for the full comparison. `comment` has the same limits as PUT. `overwrite` and `reverse_rejections` default to false. `expected_count` is a nonnegative integer or null.
+Body `{base, head, base_sha, head_sha, filters, decision, comment?, overwrite?, expected_count?, reverse_rejections?, orphan_policy?, orphan_parent?}`. Use `filters: {}` for the full comparison. `comment` has the same limits as PUT. `overwrite` and `reverse_rejections` default to false. `expected_count` is a nonnegative integer or null.
 
-200 body `{updated, closure_applied}`. With no decision filter, the direct scope is undecided items. With `overwrite: false`, a decision filter still cannot select a decided mark for a direct write. With `overwrite: true`, include `accepted` or `rejected` in the decision filter and send the preview's `will_overwrite` as `expected_count`. To explicitly renew stale decided items in a bulk scope, include `needs_renewal` and their stored decision value, and narrow by entity, subtree, or other filters as needed. The count is rechecked under the lock. A decided move partner pulled in by closure also requires overwrite, its decision value in the filter, and the correct count. An empty plan with valid overwrite confirmation returns zero counts.
+200 body `{updated: number, closure_applied: number, head_sha?: string}`. With no decision filter, the direct scope is undecided items. With `overwrite: false`, a decision filter still cannot select a decided mark for a direct write. With `overwrite: true`, include `accepted` or `rejected` in the decision filter and send the preview's `will_overwrite` as `expected_count`. To explicitly renew stale decided items in a bulk scope, include `needs_renewal` and their stored decision value, and narrow by entity, subtree, or other filters as needed. The count is rechecked under the lock. A decided move partner pulled in by closure also requires overwrite, its decision value in the filter, and the correct count. An empty plan with valid overwrite confirmation returns zero counts.
 
-PUT and bulk store direct marks and their closure in one database transaction. Acceptance includes required added declarations. Reversing a rejected required declaration needs `reverse_rejections: true`. Rejection of an added declaration includes its dependents and can override an existing acceptance or edit even when the direct scope is undecided. Move partners receive the same decision. Closure can refresh a stale dependency when a new decision on a dependent requires it. It leaves superseded dependents historical and blocks a write that would require a superseded prerequisite or move partner.
+PUT and bulk store direct marks and their closure in one database transaction. Acceptance includes required added declarations. Reversing a rejected required declaration needs `reverse_rejections: true`. Rejection of an added declaration includes its statements and subclass links and can override an existing acceptance or edit even when the direct scope is undecided. Incoming object-property and see-also references described above are preview-only. Move partners receive the same decision. Closure can refresh a stale dependency when a new decision on a dependent requires it. It leaves superseded dependents historical and blocks a write that would require a superseded prerequisite or move partner.
+
+### Orphan policies for PUT and bulk
+
+When the locked plan reports orphans, a write without a policy returns 409 `{"detail":{"code":"orphans_need_decision","orphans":Orphan[]}}` and changes neither marks nor refs. The client can cancel by making no write. The optional `orphan_parent` is an IRI and requires `"reparent"`.
+
+| `orphan_policy` | Effect |
+|---|---|
+| `reject_descendants` | Rejects orphaned draft-added classes, their added descendants reachable through added classes, and the corresponding structural and subject changes. The cascade joins the same mark transaction. If a surviving existing class still needs a resolution, the request returns the orphan conflict. |
+| `reparent` | Uses the explicit target for every orphan or the first suggestion for each orphan. Accepts the replacement placement and its declaration prerequisites. Keeps the rejected original link in the ledger. For a move, the rejected proposal may be removed from the draft to preserve the move as a unit. An already proposed replacement can be accepted in place, and a base link can be restored in the draft. |
+| `leave_undecided` | Keeps the draft classes and their unmarked changes. Resets the orphan's accepted changes outside the rejection closure and move groups to pending. A class with no viable placement carries `needs_parent: true` on its Compare and Next items. The flag follows the comparison and clears when the class gets a viable parent or its declaration is rejected. |
+
+A reparent write needs a separate mutable head branch. The target must be a surviving class in the project. Reparent refuses a rejected or removed target, a subclass cycle, or a replacement that would be excluded from apply. A newly authored link is a human `parent_added` change with an accepted mark. Existing dependency fingerprint rules still apply to other marks whose declaration context changes. The server checks the head with compare-and-swap and commits the marks in one transaction. On a detected write failure it rolls back the database and attempts to restore the branch if it still points to the failed commit. A successful reparent response includes the current `head_sha`. Use it for subsequent previews and writes.
+
+Acceptance with no eligible named placement returns the same orphan conflict. Only `"reparent"` can resolve that conflict in the acceptance request. A reviewer can also cancel and submit a new acceptance that includes a viable draft parent link.
 
 ## POST /compare/apply
 
@@ -192,11 +225,12 @@ type ApplyResponse = {
     stale: number
     superseded: number
     dependency_left_out: number
+    needs_parent: number
   }
 }
 ```
 
-Only eligible current acceptances are applied. `undecided` counts live unmarked and current pending items. `stale` and `superseded` count excluded acceptances, including historical marks. `dependency_left_out` counts current acceptances dropped because their declaration or another member of their move is ineligible. An accepted declaration removal removes its remaining statements. When no acceptance can be applied, the API returns 422 and creates no pull request. The decision preview describes a proposed decision write. Exact apply exclusion counts are part of the successful apply response.
+Only eligible current acceptances are applied. `undecided` counts live unmarked and current pending items. `stale` and `superseded` count excluded acceptances, including historical marks. `dependency_left_out` counts current acceptances dropped because their declaration or another member of their move is ineligible. An accepted declaration removal removes its remaining statements. `needs_parent` counts distinct classes flagged for a missing viable placement or excluded from apply for lacking an eligible accepted or retained base parent. It can overlap the undecided count. Apply excludes parentless added classes and changes that require them, including accepted descendants that lose their only parent. If this leaves nothing to apply, the 422 detail is `{message: "No changes are eligible to apply", left_out: ApplyResponse["left_out"]}`. No pull request is created when all acceptances are excluded. The decision preview describes a proposed decision write. Exact apply exclusion counts are part of the successful apply response.
 
 ## POST /compare/revise
 
@@ -220,27 +254,29 @@ FastAPI HTTP errors have a `detail` field. It is a string unless an object or va
 | 409 | Preview or write saw moved refs. `{message, base_sha, head_sha}` carries the current SHAs. If a locked ref disappears, detail is `"A reviewed ref no longer exists"`. A revise CAS conflict can also return `"The compared refs moved."`. |
 | 409 | Compare cursor scope, refs, or matching membership changed. Details are `"The comparison scope has changed; restart from the first page."`, `"The compared refs moved since the first page; restart from the first page."`, or `"The matching changes shifted since the first page; restart from the first page."`. |
 | 409 | PUT or bulk needs to reverse rejected dependencies. Detail `{code:"closure_rejected", reverses_rejections:ClosureMark[]}`. |
+| 409 | PUT or bulk needs an orphan policy. Detail `{code:"orphans_need_decision", orphans:Orphan[]}`. |
 | 409 | Bulk overwrite count missing or wrong, or a decided move partner is outside the overwrite authorization. Detail `{code:"count_mismatch", will_overwrite:number}`. |
 | 409 | Decision preview, decision write, or revise would change a superseded mark. Detail `{code:"change_superseded", change_id:string, superseded_by:string}`. |
 | 409 | Apply decision snapshot changed, materialization prerequisites fail, or the review branch head changed. String detail, including `"The decisions changed during apply"` for a ledger race. |
 | 413 | Compare compute exceeds the source, changed-statement, or blank-node limits. List also caps serialized pages at 8 MiB, and Tree, Locate, and Next cap serialized responses at 8 MiB. String detail. |
 | 422 | Request validation errors, potentially invalid RDF at a ref, invalid compare cursor, invalid decision ID or edit, or incompatible explicit decisions in a dependency or move group. Validation uses an array. Other failures use strings, including `"The cursor is not valid."`, `"The cursor belongs to different filters."`, and `"Overwrite requires a decision filter including accepted or rejected"`. |
 | 422 | Apply base is immutable, storage is non-Turtle, or there are no eligible acceptances. When missing prerequisites eliminate all otherwise current acceptances, detail is `{message:"Accept the new entities these changes need, or reject the changes.", missing_entity_changes:string[]}`. Otherwise no acceptances gives `"No changes are accepted"`. |
+| 422 | Invalid reparent target or head. Detail `{code:"invalid_orphan_parent", message:string}`. |
 | 422 | Revise head is immutable. Detail `"The head must be a branch"`. A base/default branch or ineligible change gives `{code:"not_revisable", message:string}`. |
 | 429 | Revise hit the daily role limit. String detail. |
 | 502 | Revise model failed or gave unusable output, including a duplicate literal or a previously marked change ID. Detail `{code:"model_failed", message:"The model did not return a usable replacement value."}`. |
-| 503 | Revise pricing unavailable or draft write failed, or apply could not write the review branch. String detail. |
+| 503 | Revise pricing unavailable or draft write failed, reparent could not write the draft, or apply could not write the review branch. String detail. |
 
 Unexpected failures can produce a generic 500. Apply also forwards errors from normal pull-request creation after rolling back an unsuccessful write.
 
 ## Recorded examples
 
-These bodies come from a run against PostgreSQL 17 with the seed in `scripts/seed_compare_review_smoke.py`. They match the shapes above. Commit IDs and SHAs vary per run.
+These bodies come from a run against PostgreSQL 17 with the seed in `scripts/seed_compare_review_smoke.py`. Additive fields reflect the current contract. The orphan policy responses were recorded separately with the API's SQLite and bare Git fixtures. Commit IDs and SHAs vary per run.
 
 Tree node (`GET /compare/tree?parent=http://example.test/Plant`, a pure move landing here):
 
 ```json
-{"iri":"http://example.test/Dog","label":"Dog","entity_type":"class","status":"moved","moved_from":["http://example.test/Animal"],"moved_to":[],"has_children":false,"counts":{"matching":1,"undecided":1,"accepted":0,"rejected":0,"ai":0,"self_matching":1,"self_undecided":1,"self_accepted":0,"self_rejected":0,"self_ai":0}}
+{"iri":"http://example.test/Dog","label":"Dog","entity_type":"class","status":"moved","moved_from":["http://example.test/Animal"],"moved_to":[],"has_children":false,"counts":{"matching":1,"undecided":1,"accepted":0,"rejected":0,"ai":0,"self_matching":1,"self_undecided":1,"self_accepted":0,"self_rejected":0,"self_ai":0,"needs_parent":0,"self_needs_parent":0}}
 ```
 
 The old parent lists the same entity as a `moved_from` ghost with `moved_to: ["http://example.test/Plant"]` and zero counts.
@@ -248,7 +284,7 @@ The old parent lists the same entity as a `moved_from` ghost with `moved_to: ["h
 `POST /compare/decisions/preview` (subtree accept):
 
 ```json
-{"will_change":7,"will_overwrite":0,"closure":[],"reverses_rejections":[],"overrides_acceptances":[],"multi_parent_entities":0}
+{"will_change":7,"will_overwrite":0,"closure":[],"reverses_rejections":[],"overrides_acceptances":[],"multi_parent_entities":0,"orphans":[]}
 ```
 
 `POST /compare/decisions/bulk` and `PUT /compare/decisions`: `{"updated":7,"closure_applied":0}`.
@@ -266,9 +302,36 @@ Errors:
 `POST /compare/apply`, first call (201) and repeat (200):
 
 ```json
-{"branch":"review/draft-c529be1a","commit_sha":"68f1d38a3c24c904a1f6f1801ac37a63a8c34486","applied":8,"pull_request_number":1,"pull_request_id":"5f868b44-6124-45f1-8c3d-b6c02adc84a6","already_existed":false,"left_out":{"undecided":2,"stale":1,"superseded":0,"dependency_left_out":0}}
+{"branch":"review/draft-c529be1a","commit_sha":"68f1d38a3c24c904a1f6f1801ac37a63a8c34486","applied":8,"pull_request_number":1,"pull_request_id":"5f868b44-6124-45f1-8c3d-b6c02adc84a6","already_existed":false,"left_out":{"undecided":2,"stale":1,"superseded":0,"dependency_left_out":0,"needs_parent":0}}
 ```
 
 The repeat returns the same body with `already_existed: true`.
 
 `GET /compare/next` returns `{"change": CompareItem, "path": ["http://example.test/Root","http://example.test/Plant","http://example.test/Moss"]}`. `GET /compare/locate` returns `{"paths":[["http://example.test/Root","http://example.test/Plant","http://example.test/Dog"],["http://example.test/Root","http://example.test/Animal","http://example.test/Dog"]]}`.
+
+### Recorded orphan policy writes
+
+Parent is under Contract, Child is under Parent, and Grandchild is under Child. Shared has Parent and Party as parents. Each example starts from the same unmarked draft. Add the field in the table to this common PUT body.
+
+```json
+{
+  "base": "main",
+  "head": "draft",
+  "base_sha": "5a6483b57abd0c39ad63e7ba6b697bafb2075623",
+  "head_sha": "a255865804d2e6f7939180f9eae1e97306c8d995",
+  "decisions": [
+    {
+      "change_id": "8827728eaeb79a0c7746a16888cc5919",
+      "decision": "rejected"
+    }
+  ]
+}
+```
+
+| Policy in the request | Recorded 200 response |
+|---|---|
+| `"orphan_policy": "reject_descendants"` | `{"updated":8,"closure_applied":7}` |
+| `"orphan_policy": "reparent"` | `{"updated":6,"closure_applied":5,"head_sha":"be338407a0b6e8992087c85e9b21140656e059d9"}` |
+| `"orphan_policy": "leave_undecided"` | `{"updated":4,"closure_applied":3}` |
+
+The reparent request omitted `orphan_parent` and used Contract. The follow-up compare showed Child's link to Parent rejected and its link to Contract accepted. The leave request showed Child with `needs_parent: true` and apply counted one class under `left_out.needs_parent` after an unrelated label was accepted.
