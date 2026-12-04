@@ -6,8 +6,8 @@ Three ledgers say where AI content came from, checked in this order:
    later writers). An exact statement match on the named head branch reads
    ``ai``. An unambiguous replacement of a single AI proposal in the same
    statement slot reads ``ai_edited``.
-2. ``translation_records``: machine translations. An added literal equal to a
-   non-rejected record's proposed value reads ``ai``.
+2. ``translation_records``: machine translations. An added literal with a
+   matching committed annotation and non-rejected record reads ``ai``.
 3. ``llm_generated_entities``: generated classes. The entity's creation and
    the changes that depend on it carry its origin (see ``apply_origins``).
 
@@ -23,6 +23,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID
 
+from rdflib import Graph, Literal, URIRef
+from rdflib.namespace import OWL, RDF
 from sqlalchemy import CursorResult, String, any_, bindparam, delete, select
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -38,6 +40,38 @@ from ontokit.services.compare_service import (
     apply_origins,
     statement_hash,
 )
+from ontokit.services.translation_annotations import ONTOKIT_TRANSLATION, translation_record_digest
+
+
+def collect_translation_digests(graph: Graph, result: CompareResult) -> None:
+    """Keep committed provenance alongside the immutable comparison in the cache."""
+    annotations: dict[tuple[str, str, str, str], set[str]] = defaultdict(set)
+    for axiom, digest in graph.subject_objects(ONTOKIT_TRANSLATION.recordDigest):
+        if not isinstance(digest, Literal) or (axiom, RDF.type, OWL.Axiom) not in graph:
+            continue
+        subject = graph.value(axiom, OWL.annotatedSource)
+        predicate = graph.value(axiom, OWL.annotatedProperty)
+        value = graph.value(axiom, OWL.annotatedTarget)
+        if (
+            isinstance(subject, URIRef)
+            and isinstance(predicate, URIRef)
+            and isinstance(value, Literal)
+            and value.language
+        ):
+            annotations[str(subject), str(predicate), value.language.lower(), str(value)].add(
+                str(digest)
+            )
+
+    if not annotations:
+        return
+    for item in result.items:
+        after = item.after
+        if after is None or after.kind != "literal" or after.language is None:
+            continue
+        digests = annotations.get((item.entity.iri, item.property, after.language, after.value))
+        if digests and len(digests) == 1:
+            (digest,) = digests
+            result.translation_digests[item.change_id] = digest
 
 
 def _item_statement(item: CompareItem) -> tuple[str, str] | None:
@@ -89,9 +123,9 @@ class StatementOriginService:
                     slot = row.subject, row.predicate, row.object_kind, row.language, row.datatype
                     slots[slot][row.statement_hash] = row
 
-        translated: set[tuple[str, str, str, str]] = set()
+        translated: set[tuple[str, str, str, str, str]] = set()
         literal_subjects = sorted(
-            {i.entity.iri for i in items if i.after is not None and i.after.kind == "literal"}
+            {i.entity.iri for i in items if i.change_id in result.translation_digests}
         )
         if literal_subjects:
             records = await self._db.scalars(
@@ -111,6 +145,7 @@ class StatementOriginService:
                             record.predicate,
                             record.language.lower(),
                             record.proposed_value,
+                            translation_record_digest(record),
                         )
                     )
 
@@ -139,8 +174,9 @@ class StatementOriginService:
                     )
                     continue
                 if after.kind == "literal" and after.language is not None:
+                    digest = result.translation_digests.get(item.change_id)
                     fact = (item.entity.iri, item.property, after.language, after.value)
-                    if fact in translated:
+                    if digest is not None and (*fact, digest) in translated:
                         tagged.append(replace(item, origin="ai", batch_id=None))
                         continue
             tagged.append(entity_tagged)

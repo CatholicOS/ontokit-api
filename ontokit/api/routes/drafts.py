@@ -33,7 +33,10 @@ from ontokit.services.compare_service import (
 from ontokit.services.llm.rate_limiter import FAIL_OPEN_EVENT, check_rate_limit
 from ontokit.services.ontology import FORMAT_MAP
 from ontokit.services.project_service import get_project_service
-from ontokit.services.statement_origin_service import StatementOriginService
+from ontokit.services.statement_origin_service import (
+    StatementOriginService,
+    collect_translation_digests,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +104,7 @@ def _prepare(
     base_graph = Graph()
     base_graph.parse(data=repo.read_file(base_sha, filename), format="turtle")
     result = compare_graphs(base_graph, draft, max_changes=MAX_COMPARE_CHANGES)
+    collect_translation_digests(draft, result)
     return base_sha, normalized, result
 
 

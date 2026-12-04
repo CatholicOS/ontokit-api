@@ -195,6 +195,7 @@ class CompareResult:
     items: list[CompareItem]
     added_entities: dict[str, dict[str, list[str]]] = field(default_factory=dict)
     multi_valued_slots: set[StatementSlot] = field(default_factory=set)
+    translation_digests: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import importlib.util
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
-from rdflib import Graph
+from rdflib import Graph, Literal, URIRef
 from sqlalchemy import create_engine, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
@@ -18,7 +19,15 @@ from sqlalchemy.orm import Session
 from ontokit.models import AIProposedStatement, LLMGeneratedEntity
 from ontokit.models.translation import TranslationRecord
 from ontokit.services.compare_service import CompareItem, CompareResult, compare_graphs
-from ontokit.services.statement_origin_service import StatementOriginService
+from ontokit.services.statement_origin_service import (
+    StatementOriginService,
+    collect_translation_digests,
+)
+from ontokit.services.translation_annotations import (
+    TranslationAnnotation,
+    annotate,
+    translation_record_digest,
+)
 
 PROJECT_ID = UUID("11111111-1111-1111-1111-111111111111")
 OTHER_PROJECT = UUID("22222222-2222-2222-2222-222222222222")
@@ -161,29 +170,38 @@ class TestTag:
         )
         assert _find(tagged, "Contract", "label_added", "es").origin == "human"
 
-    async def test_machine_translations_read_ai_unless_rejected(
-        self, session: Session, result: CompareResult
-    ) -> None:
+    async def test_machine_translations_read_ai_unless_rejected(self, session: Session) -> None:
+        head = _graph(HEAD)
         for value, language, state in (("Parte", "es", "verified"), ("Contrat", "fr", "rejected")):
             subject = EX + ("Party" if language == "es" else "Contract")
-            session.add(
-                TranslationRecord(
-                    project_id=PROJECT_ID,
-                    entity_iri=subject,
-                    predicate=LABEL,
-                    language=language.upper(),
-                    source_value="x",
-                    proposed_value=value,
-                    source_value_hash="a" * 64,
-                    translated_value_hash=value.ljust(64, "b"),
-                    model_name="mt",
-                    model_version="1",
-                    method="llm",
-                    score=0.9,
-                    state=state,
-                )
+            record = TranslationRecord(
+                project_id=PROJECT_ID,
+                entity_iri=subject,
+                predicate=LABEL,
+                language=language.upper(),
+                source_value="x",
+                proposed_value=value,
+                source_value_hash="a" * 64,
+                translated_value_hash=value.ljust(64, "b"),
+                model_name="mt",
+                model_version="1",
+                method="llm",
+                score=0.9,
+                state=state,
             )
-        session.flush()
+            session.add(record)
+            session.flush()
+            annotate(
+                head,
+                URIRef(subject),
+                URIRef(LABEL),
+                Literal(value, lang=language),
+                TranslationAnnotation(
+                    "llm", state, datetime.now(UTC), translation_record_digest(record)
+                ),
+            )
+        result = compare_graphs(_graph(BASE), head)
+        collect_translation_digests(head, result)
         tagged = await StatementOriginService(_async(session)).tag(PROJECT_ID, result)
         assert _find(tagged, "Party", "label_added", "es").origin == "ai"
         assert _find(tagged, "Contract", "label_added", "fr").origin == "human"
@@ -357,3 +375,29 @@ async def test_added_parent_is_human_when_ai_parent_remains(session: Session) ->
         EX + "B": "ai",
         EX + "C": "human",
     }
+
+
+async def test_uncommitted_translation_does_not_tag_human_text(
+    session: Session, result: CompareResult
+) -> None:
+    session.add(
+        TranslationRecord(
+            project_id=PROJECT_ID,
+            entity_iri=EX + "Party",
+            predicate=LABEL,
+            language="es",
+            source_value="Party",
+            proposed_value="Parte",
+            source_value_hash="a" * 64,
+            translated_value_hash="b" * 64,
+            model_name="mt",
+            model_version="1",
+            method="llm",
+            score=0.9,
+            state="provisional",
+        )
+    )
+    session.flush()
+    tagged = await StatementOriginService(_async(session)).tag(PROJECT_ID, result)
+    item = _find(tagged, "Party", "label_added", "es")
+    assert (item.origin, item.batch_id) == ("human", None)

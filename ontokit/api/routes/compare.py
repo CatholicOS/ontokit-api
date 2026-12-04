@@ -59,7 +59,10 @@ from ontokit.services.compare_service import (
 from ontokit.services.ontology import FORMAT_MAP
 from ontokit.services.project_service import get_project_service
 from ontokit.services.pull_request_service import get_pull_request_service
-from ontokit.services.statement_origin_service import StatementOriginService
+from ontokit.services.statement_origin_service import (
+    StatementOriginService,
+    collect_translation_digests,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +117,7 @@ def _compute(
     base_graph = parse_review_graph(repo.read_file(base_sha, filename), filename)
     head_graph = parse_review_graph(repo.read_file(head_sha, filename), filename)
     result = compare_graphs(base_graph, head_graph, max_changes=MAX_COMPARE_CHANGES)
+    collect_translation_digests(head_graph, result)
     compare_cache.put(key, result)
     return result
 
