@@ -297,6 +297,8 @@ class _Canonicalizer:
         if isinstance(node, BNode):
             return self.blank(node, path)
         if isinstance(node, RDFLiteral):
+            if node.language:
+                node = RDFLiteral(str(node), lang=node.language.lower(), normalize=False)
             return node.n3()
         return f"<{node}>"
 

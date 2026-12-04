@@ -426,3 +426,9 @@ def test_punned_entity_uses_class_as_primary_declaration() -> None:
         ]
         value = lifecycle.after or lifecycle.before
         assert value is not None and value.value == str(OWL.Class)
+
+
+def test_blank_node_literals_compare_language_tags_case_insensitively() -> None:
+    base = _graph(PREFIXES + ':A :p [ :name "Name"@EN ] .')
+    head = _graph(PREFIXES + ':A :p [ :name "Name"@en ] .')
+    assert compare_graphs(base, head).items == []
