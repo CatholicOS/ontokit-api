@@ -227,6 +227,7 @@ class BareOntologyRepository:
         committer_name: str | None = None,
         committer_email: str | None = None,
         expected_head: str | None = None,
+        review_base: str | None = None,
     ) -> CommitInfo:
         """
         Write a file to a branch and create a commit.
@@ -244,6 +245,8 @@ class BareOntologyRepository:
 
             expected_head: If provided, update the branch only when it still
                 points to this exact commit.
+            review_base: For a refreshed review, take the file tree from this
+                base and retain the previous review as the first parent.
 
         Returns:
             CommitInfo with details about the created commit
@@ -268,6 +271,16 @@ class BareOntologyRepository:
         if expected_head is not None and actual_head != expected_head:
             raise BranchHeadMismatchError(branch_name, expected_head, actual_head)
 
+        parents = [parent_commit.id] if parent_commit else []
+        if review_base is not None:
+            base_commit = self._resolve_ref(review_base)
+            parent_tree = base_commit.tree
+            if parent_commit is None or (
+                parent_commit.id != base_commit.id
+                and not self.repo.descendant_of(parent_commit.id, base_commit.id)
+            ):
+                parents.append(base_commit.id)
+
         # Build new tree with the file
         tree_builder = (
             self.repo.TreeBuilder(parent_tree) if parent_tree else self.repo.TreeBuilder()
@@ -290,8 +303,6 @@ class BareOntologyRepository:
             if committer_name is not None or committer_email is not None
             else author
         )
-
-        parents = [parent_commit.id] if parent_commit else []
 
         commit_id = self.repo.create_commit(
             None if expected_head is not None else branch_ref,
@@ -1090,6 +1101,7 @@ class BareGitRepositoryService:
         committer_name: str | None = None,
         committer_email: str | None = None,
         expected_head: str | None = None,
+        review_base: str | None = None,
     ) -> CommitInfo:
         """
         Commit changes to a branch.
@@ -1103,6 +1115,7 @@ class BareGitRepositoryService:
             author_email: Author's email address
             branch_name: Branch to commit to (defaults to active/default branch)
             expected_head: Optional full commit hash required at the atomic ref update.
+            review_base: Optional pinned base tree to use when refreshing a review.
 
         Returns:
             CommitInfo for the new commit
@@ -1122,6 +1135,7 @@ class BareGitRepositoryService:
             committer_name=committer_name,
             committer_email=committer_email,
             expected_head=expected_head,
+            review_base=review_base,
         )
 
     def get_history(

@@ -286,12 +286,13 @@ class PullRequestService:
         user: CurrentUser,
         *,
         project: Project | None = None,
+        commit: bool = True,
     ) -> tuple[PullRequest, Project]:
         """Claim and persist a PR while its project and branch locks are held.
 
         This internal seam lets suggestion submission own the complete lock set
-        once. External GitHub and notification work happens only after the
-        caller releases those locks.
+        once. Compare apply can defer the commit to persist its receipt in the
+        same transaction. External work happens after the locks are released.
         """
         project = project or await self._get_project(project_id)
         self._require_pull_request_author(project, user)
@@ -349,7 +350,8 @@ class PullRequestService:
         self.db.add(db_pr)
         try:
             await self.db.flush()
-            await self.db.commit()
+            if commit:
+                await self.db.commit()
         except Exception:
             await self.db.rollback()
             raise

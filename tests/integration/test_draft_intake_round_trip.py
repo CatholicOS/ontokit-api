@@ -243,3 +243,86 @@ async def test_concurrent_decisions_and_apply_never_ship_a_rejected_change(
     by_id = {m["change_id"]: m["decision"] for m in stored["items"]}
     assert by_id[victim["change_id"]] == "rejected"
     assert set(by_id.values()) == {"accepted", "rejected"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", ["closed", "merged"])
+async def test_apply_reuses_and_refreshes_the_review_pull_request(
+    project_id: UUID, terminal: str
+) -> None:
+    import asyncio
+
+    from ontokit.models.pull_request import PullRequest
+
+    compare_url = f"/api/v1/projects/{project_id}/compare"
+    transport = httpx.ASGITransport(app=main.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        draft = (
+            await client.post(
+                f"/api/v1/projects/{project_id}/drafts",
+                files={"file": ("enriched.ttl", ENRICHED)},
+            )
+        ).json()
+        listing = (await client.get(draft["compare_url"])).json()
+        params = {"base": "main", "head": draft["branch"]}
+        target = {**params, "base_sha": listing["base_sha"], "head_sha": listing["head_sha"]}
+        spanish = [i for i in listing["items"] if i["language"] == "es"]
+
+        async def decide(item: dict, **mark: str) -> None:
+            response = await client.put(
+                f"{compare_url}/decisions",
+                json={**target, "decisions": [{"change_id": item["change_id"], **mark}]},
+            )
+            assert response.status_code == 200, response.text
+
+        async def apply() -> httpx.Response:
+            return await client.post(f"{compare_url}/apply", json=target)
+
+        await decide(spanish[0], decision="accepted")
+        one, two = sorted(await asyncio.gather(apply(), apply()), key=lambda r: r.status_code)
+        assert (one.status_code, two.status_code) == (200, 201), (one.text, two.text)
+        reused, created = one.json(), two.json()
+        assert created["already_existed"] is False
+        assert reused == {**created, "already_existed": True}
+        summary = (await client.get(compare_url, params=params)).json()["summary"]
+        assert summary["pull_request"] == {
+            "id": created["pull_request_id"],
+            "number": created["pull_request_number"],
+            "branch": created["branch"],
+            "status": "open",
+        }
+
+        await decide(spanish[1], decision="accepted", edited_value="Reviewed")
+        refreshed = await apply()
+        assert refreshed.status_code == 200, refreshed.text
+        result = refreshed.json()
+        assert result["already_existed"] is True
+        assert result["pull_request_id"] == created["pull_request_id"]
+        assert result["branch"] == created["branch"]
+        assert result["commit_sha"] != created["commit_sha"]
+        assert result["applied"] == 2
+        review = (
+            await client.get(compare_url, params={"base": "main", "head": result["branch"]})
+        ).json()
+        assert "Reviewed" in {i["after"]["value"] for i in review["items"]}
+
+        async with async_session_maker() as db:
+            pr = await db.get(PullRequest, UUID(created["pull_request_id"]))
+            assert pr is not None
+            pr.status = terminal
+            await db.commit()
+
+        assert (await apply()).json() == result
+        await decide(spanish[1], decision="rejected")
+        replacement = await apply()
+        assert replacement.status_code == 201, replacement.text
+        assert replacement.json()["pull_request_id"] != created["pull_request_id"]
+        assert replacement.json()["branch"] != created["branch"]
+
+    async with async_session_maker() as db:
+        count = await db.scalar(
+            select(func.count())
+            .select_from(PullRequest)
+            .where(PullRequest.project_id == project_id)
+        )
+    assert count == 2

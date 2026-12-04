@@ -327,7 +327,13 @@ async def _no_lock(*_args: object) -> AsyncIterator[None]:
 
 @pytest.fixture
 def pull_requests() -> Iterator[AsyncMock]:
-    create = AsyncMock(return_value=(MagicMock(pr_number=12, id=UUID(int=7)), MagicMock()))
+    async def claim(_project_id, request, _user, **_kwargs):  # type: ignore[no-untyped-def]
+        return (
+            MagicMock(pr_number=12, id=UUID(int=7), source_branch=request.source_branch),
+            MagicMock(),
+        )
+
+    create = AsyncMock(side_effect=claim)
     with (
         patch("ontokit.api.routes.compare.get_pull_request_service") as factory,
         patch("ontokit.api.routes.compare.pull_request_write_locks", _no_lock),
@@ -545,7 +551,7 @@ def test_apply_keeps_branch_after_pr_claim_if_finalization_fails(
     async def claim(*args, **_kwargs):  # type: ignore[no-untyped-def]
         request = args[1]
         assert request.source_branch in {branch.name for branch in git.list_branches(PROJECT_ID)}
-        await db.commit()
+        claimed.source_branch = request.source_branch
         return claimed, project_row
 
     claim_mock = AsyncMock(side_effect=claim)

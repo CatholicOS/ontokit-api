@@ -6,6 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ontokit.models.pull_request import PRStatus
+
 CompareChangeType = Literal[
     "entity_added",
     "entity_removed",
@@ -70,6 +72,13 @@ class CompareItem(BaseModel):
     decision: CompareDecisionMark | None = None
 
 
+class ComparePullRequest(BaseModel):
+    id: str
+    number: int
+    branch: str
+    status: PRStatus
+
+
 class CompareSummary(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -79,6 +88,7 @@ class CompareSummary(BaseModel):
     entities_changed: int
     total_changes: int
     by_decision: dict[str, int] = Field(default_factory=dict)
+    pull_request: ComparePullRequest | None = None
 
 
 class CompareResponse(BaseModel):
@@ -200,3 +210,4 @@ class ApplyResponse(BaseModel):
     applied: int = Field(description="Accepted changes in the pull request.")
     pull_request_number: int
     pull_request_id: str
+    already_existed: bool = Field(description="The pull request was reused or refreshed.")
