@@ -601,12 +601,18 @@ def summarize(items: Sequence[CompareItem]) -> CompareSummary:
     )
 
 
-def _encode_cursor(offset: int, base_sha: str, head_sha: str, filters: CompareFilters) -> str:
-    raw = json.dumps({"o": offset, "b": base_sha, "h": head_sha, "f": filters.fingerprint()})
+def _encode_cursor(
+    offset: int, base_sha: str, head_sha: str, filters: CompareFilters, membership: str | None
+) -> str:
+    raw = json.dumps(
+        {"o": offset, "b": base_sha, "h": head_sha, "f": filters.fingerprint(), "m": membership}
+    )
     return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
 
 
-def _decode_cursor(cursor: str, base_sha: str, head_sha: str, filters: CompareFilters) -> int:
+def _decode_cursor(
+    cursor: str, base_sha: str, head_sha: str, filters: CompareFilters, membership: str | None
+) -> int:
     try:
         padded = cursor + "=" * (-len(cursor) % 4)
         data = json.loads(base64.urlsafe_b64decode(padded.encode()))
@@ -614,13 +620,17 @@ def _decode_cursor(cursor: str, base_sha: str, head_sha: str, filters: CompareFi
         cursor_base, cursor_head, fingerprint = data["b"], data["h"], data["f"]
     except (binascii.Error, ValueError, KeyError, TypeError) as exc:
         raise InvalidCompareCursor("The cursor is not valid.") from exc
-    if not isinstance(offset, int) or offset < 0:
+    if type(offset) is not int or offset < 0:
         raise InvalidCompareCursor("The cursor is not valid.")
     if fingerprint != filters.fingerprint():
         raise InvalidCompareCursor("The cursor belongs to different filters.")
     if (cursor_base, cursor_head) != (base_sha, head_sha):
         raise StaleCompareCursor(
             "The compared refs moved since the first page; restart from the first page."
+        )
+    if data.get("m") != membership:
+        raise StaleCompareCursor(
+            "The matching changes shifted since the first page; restart from the first page."
         )
     return offset
 
@@ -635,11 +645,20 @@ def page_items(
     cursor: str | None,
 ) -> ComparePage:
     """Filter and page items; the summary always covers the whole comparison."""
-    offset = _decode_cursor(cursor, base_sha, head_sha, filters) if cursor else 0
     matching = [item for item in items if filters.matches(item)]
+    membership = None
+    if filters.origin or filters.decision:
+        membership = hashlib.sha256(
+            "".join(item.change_id for item in matching).encode()
+        ).hexdigest()
+    offset = _decode_cursor(cursor, base_sha, head_sha, filters, membership) if cursor else 0
     page = matching[offset : offset + limit]
     end = offset + len(page)
-    next_cursor = _encode_cursor(end, base_sha, head_sha, filters) if end < len(matching) else None
+    next_cursor = (
+        _encode_cursor(end, base_sha, head_sha, filters, membership)
+        if end < len(matching)
+        else None
+    )
     return ComparePage(
         items=page, total=len(matching), summary=summarize(items), next_cursor=next_cursor
     )

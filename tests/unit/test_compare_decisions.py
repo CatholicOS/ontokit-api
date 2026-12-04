@@ -498,3 +498,23 @@ def test_apply_requires_reconfirming_marks_after_either_ref_moves(
 
     _decide(client, current, [{"change_id": change_id, "decision": "accepted"}])
     assert client.post(APPLY, json=_target(current)).status_code == 201
+
+
+@pytest.mark.usefixtures("project", "git", "store")
+def test_decision_filter_cursor_rejects_changed_membership(
+    authed_client: tuple[TestClient, AsyncMock],
+) -> None:
+    client, _ = authed_client
+    snapshot = _listing(client, decision="undecided", limit="1")
+    first = snapshot["items"][0]
+    _decide(client, snapshot, [{"change_id": first["change_id"], "decision": "accepted"}])
+    response = client.get(
+        COMPARE,
+        params={
+            "base": "main",
+            "head": "draft",
+            "decision": "undecided",
+            "cursor": snapshot["next_cursor"],
+        },
+    )
+    assert response.status_code == 409
