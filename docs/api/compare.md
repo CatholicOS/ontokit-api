@@ -1,6 +1,6 @@
 # Entity-level compare API
 
-Status: built on `claude/compare-review-1204` (2026-12-04). This file is the authoritative contract; the web session codes against it.
+For the client request and response contract, see [Compare review API contract](compare-review-tree-contract.md).
 
 ## Request
 
@@ -21,7 +21,7 @@ Status: built on `claude/compare-review-1204` (2026-12-04). This file is the aut
 
 Access follows project read access, the same check as `GET /revisions/diff`.
 
-Entity and subtree filters can be combined and are bound to the cursor. Subtrees place surviving entities under their head parents and removed entities under their base parents. A move's parent changes match under its old parents and its other changes follow the head hierarchy. The `undecided` filter includes unmarked changes and marks reset to `pending`. The explicit `pending` filter still selects reset marks.
+Entity and subtree filters can be combined and are bound to the cursor. Subtrees place surviving entities under their head parents and removed entities under their base parents. A move's parent changes match under its old parents and its other changes follow the head hierarchy. The `undecided` filter includes unmarked changes and marks reset to `pending`. The explicit `pending` filter selects current reset marks. The `needs_renewal` filter selects live items with stale marks or replacement history.
 
 ## Response
 
@@ -98,20 +98,20 @@ Every other change reads `human`. The retention job purges statement proposals o
 
 Reviewer marks key on the project, `base`, `head` (as the client names them, usually branch names), and `change_id`. They survive sessions and new commits on the head.
 
-- **`GET /compare`** includes `decision` on each item: `{decision, edited_value, comment, user_id, updated_at, state, superseded_by, stale}`, or null. The repeatable `decision` filter also accepts `needs_renewal`, which selects live items with a stale mark or a `supersedes` field. `summary.needs_renewal` gives the count across the whole comparison. `summary.by_decision` keeps the existing accepted, rejected, pending, and undecided counts.
+- **`GET /compare`** includes `decision` on each item: `{decision, edited_value, comment, user_id, updated_at, state, superseded_by}`, or null. The repeatable `decision` filter also accepts `needs_renewal`, which selects live items with a stale mark or a `supersedes` field. `summary.needs_renewal` gives the count across the whole comparison. `summary.by_decision` keeps the existing accepted, rejected, pending, and undecided counts.
 - **`PUT /compare/decisions`** takes `{base, head, base_sha, head_sha, decisions: [{change_id, decision, edited_value?, comment?}]}`, at most 500 entries.
   - `decision` is `accepted`, `rejected`, or `pending` (reset).
   - `edited_value` is replacement text for a label, definition, or annotation that is `_added` or `_changed`. It keeps the change's language and datatype and requires `accepted`.
 - **`POST /compare/decisions/preview`** takes `{base, head, base_sha, head_sha, decision, change_ids?, filters?, overwrite?}`. Supply exactly one of up to 500 explicit IDs or the same filters as `GET /compare`. Preview returns `will_change` (all marks the write would store), `will_overwrite` (accepted or rejected marks it would replace), `closure`, `reverses_rejections`, `overrides_acceptances`, and `multi_parent_entities` (the number of directly matched entities with more than one head parent). The first two lists hold `{change_id, iri, label, current_decision}`; `overrides_acceptances` omits the label. An unmarked change has `current_decision: null`. Preview stores nothing.
 - **`POST /compare/decisions/bulk`** takes `{base, head, base_sha, head_sha, filters, decision, comment?, overwrite?, expected_count?, reverse_rejections?}`. By default it selects only matching undecided changes, including marks reset to `pending`. To replace decided marks in the filter, set `overwrite: true`, include `accepted` or `rejected` in `filters.decision`, and pass the preview's `will_overwrite` as `expected_count`. A missing or mismatched count returns 409 with `detail.code: "count_mismatch"` and `detail.will_overwrite`. List view can clear decisions using `decision: "pending"` in filtered overwrite preview and bulk.
-- **PUT and bulk responses** return `{updated, closure_applied}`. Both writes store the closure and the selected decisions in the same transaction. Accepting changes also accepts required declarations. Rejecting an added entity also rejects its dependents, including edited acceptances. Move halves receive the same decision, including on reset. A write that needs to accept a rejected dependency returns 409 with `detail.code: "closure_rejected"` and `detail.reverses_rejections` unless the client passes `reverse_rejections: true`.
+- **PUT and bulk responses** return `{updated, closure_applied}`. Both writes store the closure and the selected decisions in the same transaction. A decided move partner requires the same bulk overwrite confirmation as a directly selected mark. Accepting changes also accepts required declarations. Rejecting an added entity also rejects its dependents, including edited acceptances. Move halves receive the same decision, including on reset. Superseded marks stay historical. A write that needs to accept a rejected dependency returns 409 with `detail.code: "closure_rejected"` and `detail.reverses_rejections` unless the client passes `reverse_rejections: true`.
 - **`GET /compare/decisions?base=&head=`** lists stored marks with the same `state` and `superseded_by` fields. `orphaned` flags missing changes with no explicit replacement.
 
-A mark is `current` when its change still exists and its dependency fingerprint matches. The fingerprint covers the sorted change IDs on each new declaration the change depends on. Legacy null fingerprints are treated as empty. A missing change or changed fingerprint makes the mark `stale`. An explicit replacement makes it `superseded` and sets `superseded_by` to the new change ID. The replacement item carries `supersedes: {change_id, decision, edited_value}` when the previous proposal was accepted or rejected. The replacement needs its own decision. The original List view can still read the compatibility boolean `stale`, which is true for any non-current mark.
+A mark is `current` when its change still exists and its dependency fingerprint matches. The fingerprint covers the sorted change IDs on each new declaration the change depends on. Legacy null fingerprints are treated as empty. A missing change or changed fingerprint makes the mark `stale`. An explicit replacement makes it `superseded` and sets `superseded_by` to the new change ID. The replacement item carries `supersedes: {change_id, decision, edited_value}` when the previous proposal was accepted or rejected. The replacement needs its own decision. The List view reads `state` to distinguish stale and superseded marks.
 
 Preview and both decision writes need editor or above. `base_sha` and `head_sha` are the commits the reviewer saw. If either ref has moved, the server stores nothing and answers 409 with the current SHAs. An unknown `change_id`, or an edit on a change that cannot take one, answers 422, and nothing in that request is stored.
 
-With a `decision` filter, offset cursors can skip or repeat items when marks change between pages. Reload from the first page after deciding.
+A cursor is scoped to the project and ref names even when the SHAs match. With a decision or origin filter, a membership change invalidates the cursor. Reload from the first page after a 409.
 
 ## Tree
 
@@ -140,7 +140,7 @@ The server starts from the base commit and applies current `accepted` changes wh
 
 ## Revise
 
-`POST /api/v1/projects/{project_id}/compare/revise` takes `{base, head, base_sha, head_sha, change_id}`. The caller needs editor access, and `head` must name a branch. The route uses the same model configuration, rate limit, budget reservation, and optional `X-BYO-API-Key` header as suggestion generation.
+`POST /api/v1/projects/{project_id}/compare/revise` takes `{base, head, base_sha, head_sha, change_id}`. The caller needs editor access, and `head` must name a branch separate from the base and the default branch. The route uses the same model configuration, rate limit, budget reservation, and optional `X-BYO-API-Key` header as suggestion generation.
 
 The model proposes one replacement for an added or changed literal of origin `ai` or `ai_edited`. The replacement keeps the predicate, language tag, and datatype and commits to the draft branch. Its provenance has source `compare_revise`. A revision carries forward the old decision as history and starts the new proposal undecided.
 
@@ -191,7 +191,7 @@ The server parses the file, normalizes it through the deterministic Turtle seria
 | Code | When |
 |---|---|
 | 404 | Unknown project, no history, an unresolvable ref, or no ontology file at a ref. |
-| 409 | A ref moved or the entity/subtree scope changed. Restart from the first page. |
+| 409 | A ref moved or the project, ref-name, entity, or subtree scope changed. Restart from the first page. |
 | 413 | More than 250,000 changed statements. |
 | 422 | Bad parameters, a malformed cursor or one issued for different non-scope filters, or an ontology that does not parse. |
 
