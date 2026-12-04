@@ -5,9 +5,11 @@ allowing multiple users to work on different branches simultaneously
 without the limitations of working directory-based operations.
 """
 
+import hashlib
 import re
 import shutil
 import subprocess
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1474,6 +1476,113 @@ def _find_ontology_iri(graph: Graph) -> str | None:
     )
 
 
+def _blank_labels_visible(graph: Graph) -> bool:
+    """Return True when Turtle output would print a blank-node label.
+
+    The Turtle serializer writes a blank node inline, as ``[ ... ]``, when at
+    most one triple refers to it and it is not on a reference cycle. Such
+    output is independent of the parser's blank-node identifiers, so only
+    shared or cyclic blank nodes need canonical labels.
+    """
+    references: dict[BNode, int] = {}
+    subjects: set[BNode] = set()
+    children: dict[BNode, list[BNode]] = {}
+    anchors: list[BNode] = []
+    for s, _, o in graph:
+        if isinstance(s, BNode):
+            subjects.add(s)
+        if isinstance(o, BNode):
+            count = references.get(o, 0) + 1
+            if count > 1:
+                return True
+            references[o] = count
+            if isinstance(s, BNode):
+                children.setdefault(s, []).append(o)
+            else:
+                anchors.append(o)
+    # Every node has at most one referrer here, so the blank nodes form trees
+    # rooted at named subjects or unreferenced blank subjects, plus any cycles.
+    anchors.extend(node for node in subjects if node not in references)
+    reached: set[BNode] = set()
+    while anchors:
+        node = anchors.pop()
+        if node not in reached:
+            reached.add(node)
+            anchors.extend(children.get(node, ()))
+    return len(reached) < len(subjects | references.keys())
+
+
+def _relabel_blank_trees(graph: Graph) -> Graph:
+    """Give tree-shaped blank nodes labels derived from content and position.
+
+    Turtle writes these nodes inline but orders sibling nodes by label, so the
+    labels must not depend on the parser. Each node's label hashes its referrer,
+    predicate, and subtree content; interchangeable siblings take an index,
+    and swapping them yields an isomorphic, byte-identical result. Runs in
+    linear time; callers use it only when ``_blank_labels_visible`` is False.
+    """
+    content: dict[BNode, str] = {}
+    outgoing: dict[BNode, list[tuple[Any, Any]]] = {}
+    roots: list[tuple[str, str, BNode]] = []
+    for s, p, o in graph:
+        if isinstance(s, BNode):
+            outgoing.setdefault(s, []).append((p, o))
+        if isinstance(o, BNode) and not isinstance(s, BNode):
+            roots.append((str(s), str(p), o))
+    referenced = {o for _, _, o in graph if isinstance(o, BNode)}
+    roots.extend(("", "", node) for node in outgoing if node not in referenced)
+
+    def digest(*parts: str) -> str:
+        return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()
+
+    # Bottom-up content hashes, iteratively: the blank nodes form trees.
+    stack: list[BNode] = [node for _, _, node in roots]
+    while stack:
+        node = stack[-1]
+        pending = [
+            o for _, o in outgoing.get(node, ()) if isinstance(o, BNode) and o not in content
+        ]
+        if pending:
+            stack.extend(pending)
+            continue
+        stack.pop()
+        if node not in content:
+            lines = sorted(
+                f"{p.n3()} {content[o] if isinstance(o, BNode) else o.n3()}"
+                for p, o in outgoing.get(node, ())
+            )
+            content[node] = digest(*lines)
+
+    labels: dict[BNode, BNode] = {}
+    seen: dict[str, int] = {}
+    queue = deque(sorted(roots, key=lambda r: (r[0], r[1], content[r[2]])))
+    while queue:
+        parent, predicate, node = queue.popleft()
+        key = digest(parent, predicate, content[node])
+        index = seen.get(key, 0)
+        seen[key] = index + 1
+        label = BNode("b" + digest(key, str(index))[:32])
+        labels[node] = label
+        children = sorted((str(p), o) for p, o in outgoing.get(node, ()) if isinstance(o, BNode))
+        queue.extend(
+            sorted(
+                ((str(label), pred, child) for pred, child in children),
+                key=lambda r: (r[1], content[r[2]]),
+            )
+        )
+
+    relabeled = Graph()
+    for s, p, o in graph:
+        relabeled.add(
+            (
+                labels.get(s, s) if isinstance(s, BNode) else s,
+                p,
+                labels.get(o, o) if isinstance(o, BNode) else o,
+            )
+        )
+    return relabeled
+
+
 def serialize_deterministic(graph: Graph) -> str:
     """
     Serialize graph to Turtle with deterministic triple ordering.
@@ -1481,8 +1590,13 @@ def serialize_deterministic(graph: Graph) -> str:
     This ensures consistent diffs in version control.
     """
     base = _find_ontology_iri(graph)
-    has_blank_nodes = any(isinstance(s, BNode) or isinstance(o, BNode) for s, _, o in graph)
-    source = to_canonical_graph(graph) if has_blank_nodes else graph
+    # Canonical labeling costs roughly cubic time in the graph size, so pay for it
+    # only when the Turtle output would show a blank-node label.
+    source: Graph
+    if _blank_labels_visible(graph):
+        source = to_canonical_graph(graph)
+    else:
+        source = _relabel_blank_trees(graph)
 
     ordered = Graph()
     for prefix, namespace in sorted(graph.namespaces()):

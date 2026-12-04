@@ -1126,3 +1126,76 @@ class TestGetBareGitService:
 
         svc = get_bare_git_service()
         assert isinstance(svc, BareGitRepositoryService)
+
+
+def _restriction_ontology(classes: int) -> str:
+    lines = [
+        "@prefix : <http://example.org/o#> .",
+        "@prefix owl: <http://www.w3.org/2002/07/owl#> .",
+        "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .",
+        "<http://example.org/o> a owl:Ontology .",
+    ]
+    for i in range(classes):
+        lines.append(
+            f':C{i} a owl:Class ; rdfs:label "C{i}"@en ; '
+            f"rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; "
+            f"owl:someValuesFrom :C{(i * 7) % classes} ] , "
+            f"[ a owl:Restriction ; owl:onProperty :q ; owl:someValuesFrom :C{i // 2} ] , "
+            f"[ a owl:Restriction ; owl:onProperty :q ; owl:someValuesFrom :C{i // 2} ] ."
+        )
+    return "\n".join(lines) + "\n"
+
+
+class TestDeterministicBlankNodes:
+    def test_tree_shaped_blank_nodes_serialize_identically_across_parses(self) -> None:
+        import random
+
+        from rdflib import Graph
+
+        from ontokit.git.bare_repository import serialize_deterministic
+
+        text = _restriction_ontology(40)
+        first = Graph().parse(data=text, format="turtle")
+        triples = list(Graph().parse(data=text, format="turtle"))
+        random.Random(7).shuffle(triples)
+        shuffled = Graph()
+        for prefix, namespace in first.namespaces():
+            shuffled.bind(prefix, namespace)
+        for triple in triples:
+            shuffled.add(triple)
+        output = serialize_deterministic(first)
+        assert output == serialize_deterministic(shuffled)
+        assert "_:" not in output
+        reparsed = Graph().parse(data=output, format="turtle")
+        assert len(reparsed) == len(first)
+
+    def test_tree_shaped_blank_nodes_avoid_canonical_labeling(self) -> None:
+        import time
+        from unittest.mock import patch
+
+        from rdflib import Graph
+
+        from ontokit.git.bare_repository import serialize_deterministic
+
+        graph = Graph().parse(data=_restriction_ontology(2_000), format="turtle")
+        with patch("ontokit.git.bare_repository.to_canonical_graph") as canonical:
+            started = time.perf_counter()
+            serialize_deterministic(graph)
+        canonical.assert_not_called()
+        assert time.perf_counter() - started < 10
+
+    def test_shared_or_cyclic_blank_nodes_still_use_canonical_labels(self) -> None:
+        from rdflib import Graph
+
+        from ontokit.git.bare_repository import _blank_labels_visible
+
+        prefix = "@prefix : <http://e/#> .\n"
+        assert _blank_labels_visible(
+            Graph().parse(data=prefix + ":a :p _:s . :b :p _:s .", format="turtle")
+        )
+        assert _blank_labels_visible(
+            Graph().parse(data=prefix + "_:a :p _:b . _:b :p _:a .", format="turtle")
+        )
+        assert not _blank_labels_visible(
+            Graph().parse(data=prefix + ":a :p [ :q [ :r 1 ] ] . [] :s 2 .", format="turtle")
+        )
