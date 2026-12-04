@@ -80,7 +80,15 @@ Access follows project read access, the same check as `GET /revisions/diff`.
 
 ## Origin
 
-`origin` and `batch_id` come from the generation ledger (`llm_generated_entities`). They apply only to an `entity_added` item and to the items that depend on it. Every other change reads `human` until Unit 2 extends the ledger to statements on existing entities.
+Each item's `origin` and `batch_id` come from three ledgers, checked in order:
+
+1. **`ai_proposed_statements`** holds one row per statement an AI run proposed. Unit 3's draft intake writes it, and `StatementOriginService.record` writes it for any later caller.
+   - **Exact match:** an item whose statement matches a row reads `ai`, with that row's batch. This covers both additions and removals.
+   - **Edited value:** an added value on a slot (entity, property, language) where the AI proposed something else reads `ai_edited`. This needs the AI's proposal to sit on the head branch, so it applies only when `head` is a branch name.
+2. **`translation_records`:** an added literal equal to a non-rejected machine translation reads `ai`. Its `batch_id` is null, because translation records have no batch.
+3. **`llm_generated_entities`:** a generated class's `entity_added` item, and the changes that depend on it, carry that class's origin.
+
+Every other change reads `human`. The retention job purges statement proposals on the same schedule as generated entities (`LLM_GENERATED_ENTITY_RETENTION_DAYS`, default 365).
 
 ## Errors
 

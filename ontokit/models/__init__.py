@@ -1,5 +1,6 @@
 """SQLAlchemy database models."""
 
+from ontokit.models.ai_proposed_statement import AIProposedStatement
 from ontokit.models.branch_metadata import BranchMetadata
 from ontokit.models.change_event import ChangeEventType, EntityChangeEvent
 from ontokit.models.change_history_watermark import ChangeHistoryWatermark
@@ -57,6 +58,7 @@ from ontokit.models.user_github_token import UserGitHubToken
 __all__ = [
     "BranchMetadata",
     "LLMAuditLog",
+    "AIProposedStatement",
     "LLMGeneratedEntity",
     "ProjectLLMConfig",
     "ChangeEventType",

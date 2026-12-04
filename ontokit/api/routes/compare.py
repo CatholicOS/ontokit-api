@@ -23,20 +23,19 @@ from ontokit.schemas.compare import (
     CompareResponse,
     CompareSummary,
 )
-from ontokit.services.ai_origin_service import AIOriginService
 from ontokit.services.compare_service import (
     CompareFilters,
     CompareResult,
     CompareTooLarge,
     InvalidCompareCursor,
     StaleCompareCursor,
-    apply_origins,
     compare_cache,
     compare_graphs,
     page_items,
 )
 from ontokit.services.ontology import FORMAT_MAP
 from ontokit.services.project_service import get_project_service
+from ontokit.services.statement_origin_service import StatementOriginService
 
 logger = logging.getLogger(__name__)
 
@@ -69,9 +68,13 @@ def _parse(content: bytes, filename: str) -> Graph:
     return graph
 
 
-def _resolve(git: GitRepositoryService, project_id: UUID, base: str, head: str) -> tuple[str, str]:
+def _resolve(
+    git: GitRepositoryService, project_id: UUID, base: str, head: str
+) -> tuple[str, str, bool]:
+    """Return both commit SHAs and whether ``head`` names a branch."""
     repo = git.get_repository(project_id)
-    return repo.get_branch_commit_hash(base), repo.get_branch_commit_hash(head)
+    head_is_branch = f"refs/heads/{head}" in repo.repo.references
+    return repo.get_branch_commit_hash(base), repo.get_branch_commit_hash(head), head_is_branch
 
 
 def _compute(
@@ -118,7 +121,9 @@ async def compare_refs(
     filename = project.git_ontology_path or os.path.basename(project.source_file_path)
 
     try:
-        base_sha, head_sha = await asyncio.to_thread(_resolve, git, project_id, base, head)
+        base_sha, head_sha, head_is_branch = await asyncio.to_thread(
+            _resolve, git, project_id, base, head
+        )
     except ValueError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
 
@@ -139,10 +144,9 @@ async def compare_refs(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "The ontology could not be parsed at one ref"
         ) from exc
 
-    items = result.items
-    if result.added_entities:
-        resolved = await AIOriginService(db).resolve(project_id, result.added_entities)
-        items = apply_origins(items, resolved)
+    items = await StatementOriginService(db).tag(
+        project_id, result, head_branch=head if head_is_branch else None
+    )
 
     filters = CompareFilters(
         change_type=change_type or (),

@@ -304,6 +304,23 @@ def canonical_statements(graph: Graph) -> set[_Statement]:
     return statements
 
 
+def statement_hash(
+    subject: str,
+    predicate: str,
+    kind: str,
+    value: str,
+    language: str | None,
+    datatype: str | None,
+) -> str:
+    """Hash one canonical statement; the AI proposal ledger stores the same key."""
+    payload = json.dumps(
+        [subject, predicate, kind, value, language.lower() if language else None, datatype],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 # --- entity facts ---------------------------------------------------------
 
 

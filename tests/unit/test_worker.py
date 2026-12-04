@@ -1927,12 +1927,18 @@ async def test_history_and_ledger_crons_run_daily(mock_ctx, mock_db_session, moc
         second: _repository_with_branches("main", "suggest/contributor/proposal"),
     }.__getitem__
     purge = AsyncMock(return_value=2)
+    purge_statements = AsyncMock(return_value=3)
     with (
         patch.object(worker, "BareGitRepositoryService", return_value=git),
         patch.object(worker, "AIOriginService", return_value=Mock(purge_older_than=purge)),
+        patch.object(
+            worker,
+            "StatementOriginService",
+            return_value=Mock(purge_older_than=purge_statements),
+        ),
     ):
         await worker.sweep_change_history(mock_ctx)
-        await worker.purge_generated_entity_ledger(mock_ctx)
+        purged = await worker.purge_generated_entity_ledger(mock_ctx)
 
     assert [call.args for call in mock_redis.enqueue_job.await_args_list] == [
         ("reconcile_change_history_task", str(first), "trunk"),
@@ -1945,6 +1951,8 @@ async def test_history_and_ledger_crons_run_daily(mock_ctx, mock_db_session, moc
         f"change-history:{second}:main:head-of-main",
     ]
     purge.assert_awaited_once_with(365)
+    purge_statements.assert_awaited_once_with(365)
+    assert purged == 5
     mock_db_session.commit.assert_awaited_once()
     for coroutine in (worker.sweep_change_history, worker.purge_generated_entity_ledger):
         (job,) = [job for job in worker.WorkerSettings.cron_jobs if job.coroutine is coroutine]

@@ -74,7 +74,7 @@ def project_service() -> Iterator[MagicMock]:
 @pytest.fixture
 def origins() -> Iterator[AsyncMock]:
     resolve = AsyncMock(return_value={})
-    with patch("ontokit.api.routes.compare.AIOriginService") as cls:
+    with patch("ontokit.services.statement_origin_service.AIOriginService") as cls:
         cls.return_value.resolve = resolve
         yield resolve
 
