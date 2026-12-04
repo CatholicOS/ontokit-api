@@ -1281,3 +1281,14 @@ class TestSerializerBlankNodeProperties:
                         )
                     )
                 assert serialize_deterministic(twin) == output, seed
+
+
+@pytest.mark.parametrize("alias", ["/main", "//main", "main/", "refs/heads/main"])
+def test_review_ref_refuses_aliases_of_a_branch(
+    initialized_service: BareGitRepositoryService, project_id: uuid.UUID, alias: str
+) -> None:
+    """libgit2 collapses slashes; an alias must not resolve as the branch it shadows."""
+    repo = initialized_service.get_repository(project_id)
+    assert repo.resolve_review_ref("main")[1] is True
+    with pytest.raises(ValueError, match="Cannot resolve"):
+        repo.resolve_review_ref(alias)

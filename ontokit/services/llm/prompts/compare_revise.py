@@ -4,6 +4,15 @@ import json
 
 from ontokit.services.llm.prompts import harden_messages
 
+# The model sees at most this much of the literal; a longer one is refused,
+# because a revision of a truncated value would silently drop the rest.
+MAX_REVISE_VALUE_CHARS = 8_000
+
+
+def fits_revise_prompt(value: str) -> bool:
+    """Return True when the whole literal reaches the model, escapes included."""
+    return len(json.dumps(value, ensure_ascii=False)) <= MAX_REVISE_VALUE_CHARS
+
 
 def build_revise_messages(
     *, current_value: str, entity_label: str, property_iri: str, language: str | None
@@ -26,7 +35,7 @@ def build_revise_messages(
                         "entity_label": entity_label[:1_000],
                         "property": property_iri[:2_000],
                         "language": language,
-                        "current_value": current_value[:8_000],
+                        "current_value": current_value[:MAX_REVISE_VALUE_CHARS],
                     },
                     ensure_ascii=False,
                 ),
