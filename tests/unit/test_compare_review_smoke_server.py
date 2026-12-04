@@ -109,8 +109,12 @@ def test_auth_overrides_receive_the_request(
 
     captured: dict[str, object] = {}
     monkeypatch.setenv(smoke.OPT_IN, "1")
-    monkeypatch.setitem(sys.modules, "uvicorn", SimpleNamespace(run=lambda *a, **k: None))
-    monkeypatch.setattr(smoke, "refusal", lambda *a, **k: None)
+
+    def no_op(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setitem(sys.modules, "uvicorn", SimpleNamespace(run=no_op))
+    monkeypatch.setattr(smoke, "refusal", no_op)
     monkeypatch.setattr(app, "dependency_overrides", captured)
 
     assert smoke.main(["smoke"]) == 0
