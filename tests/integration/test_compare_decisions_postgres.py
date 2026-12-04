@@ -63,7 +63,7 @@ async def test_twenty_five_hundred_marks_upsert_in_chunks(real_db_session: Async
     assert count == 2_500
     marks = await service.load(project_id, "main", "draft/es")
     assert {m.decision for m in marks} == {"accepted"}
-    merged = CompareDecisionService.apply(items, marks, "b" * 40)
+    merged = CompareDecisionService.apply(items, marks, "a" * 40, "b" * 40)
     assert merged[0].decision is not None
     assert merged[0].decision.edited_value == ChangeValue("literal", "Clase revisada", "es", None)
     assert merged[0].decision.stale is False
