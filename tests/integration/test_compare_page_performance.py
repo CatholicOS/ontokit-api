@@ -17,7 +17,7 @@ from sqlalchemy import delete, event, insert, update
 
 from ontokit import main
 from ontokit.api.routes import compare
-from ontokit.core.auth import CurrentUser, get_current_user
+from ontokit.core.auth import CurrentUser, get_current_user, get_current_user_optional
 from ontokit.core.config import settings
 from ontokit.core.database import async_session_maker, engine
 from ontokit.git.bare_repository import BareGitRepositoryService
@@ -208,6 +208,12 @@ async def test_populated_compare_page_budget(
             # Writes from a separate transaction must invalidate the same warm
             # overlay, including callers that bypass the HTTP write routes.
             filtered = {"base": "main", "head": "draft", "origin": "ai", "limit": "1"}
+            # Reviewer comments reach members only; the client below signs in.
+            monkeypatch.setitem(
+                main.app.dependency_overrides,
+                get_current_user_optional,
+                lambda: CurrentUser(id="bench"),
+            )
             first = (await client.get(url, params=filtered)).json()
             item = first["items"][0]
             assert item["decision"] is not None
@@ -225,6 +231,11 @@ async def test_populated_compare_page_budget(
                 await db.commit()
                 after_commit = (await client.get(url, params=filtered)).json()["items"][0]
                 assert after_commit["decision"]["comment"] == "Reviewed again"
+                # Signed-out readers never see reviewer comments or IDs.
+                monkeypatch.delitem(main.app.dependency_overrides, get_current_user_optional)
+                anonymous = (await client.get(url, params=filtered)).json()["items"][0]
+                assert anonymous["decision"]["comment"] is None
+                assert anonymous["decision"]["user_id"] is None
 
                 await db.execute(
                     update(AIProposedStatement)
