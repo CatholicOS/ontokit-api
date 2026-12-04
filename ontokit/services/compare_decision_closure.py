@@ -6,7 +6,16 @@ from collections import defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from rdflib import RDFS
+
 from ontokit.services.compare_decision_service import DecisionError, DecisionInput
+from ontokit.services.compare_parents import (
+    SUBCLASS,
+    ReviewOrphan,
+    ReviewParents,
+    current_marks,
+    eligible_changes,
+)
 from ontokit.services.compare_service import (
     CompareHierarchy,
     CompareItem,
@@ -22,6 +31,9 @@ class DecisionPlan:
     overrides_acceptances: list[CompareItem]
     will_overwrite: int
     multi_parent_entities: int
+    orphans: list[ReviewOrphan]
+    acceptance_orphans: set[str]
+    preview_only: list[CompareItem]
 
 
 class SupersededChangeError(DecisionError):
@@ -69,6 +81,7 @@ def plan_decisions(
     required = {change_id: entry.decision for change_id, entry in inputs.items()}
     expanded_moves: set[tuple[HierarchyKind, str, str]] = set()
     closure: list[CompareItem] = []
+    preview_only: dict[str, CompareItem] = {}
     reverses: dict[str, CompareItem] = {}
     overrides: dict[str, CompareItem] = {}
 
@@ -112,6 +125,28 @@ def plan_decisions(
         elif decision == "rejected" and item.change_type == "entity_added":
             for dependent in dependents.get(change_id, ()):
                 affected = by_id[dependent]
+                property_node = hierarchy.nodes.get(("property", affected.property))
+                if (
+                    dependent not in required
+                    and affected.entity.iri != item.entity.iri
+                    and affected.after is not None
+                    and affected.after.kind == "iri"
+                    and affected.after.value == item.entity.iri
+                    and (
+                        affected.property == str(RDFS.seeAlso)
+                        or (
+                            property_node is not None
+                            and property_node.entity.type == "object_property"
+                        )
+                    )
+                ):
+                    if (
+                        affected.decision is None
+                        or affected.decision.state == "current"
+                        and affected.decision.decision != "rejected"
+                    ):
+                        preview_only[dependent] = affected
+                    continue
                 require(dependent, decision)
                 if dependent in inputs and current_decision(affected) == "accepted":
                     overrides[dependent] = affected
@@ -123,6 +158,38 @@ def plan_decisions(
             node = hierarchy.nodes.get((kind_name, iri))
             if node is not None and len(node.head_parents or ()) > 1:
                 shared_entities.add(iri)
+    orphans: list[ReviewOrphan] = []
+    acceptance_orphans: set[str] = set()
+    rejected = [
+        by_id[change_id]
+        for change_id, entry in inputs.items()
+        if entry.decision == "rejected"
+        and (
+            by_id[change_id].change_type == "entity_added" or by_id[change_id].property == SUBCLASS
+        )
+    ]
+    accepting_classes = {
+        by_id[change_id].entity.iri
+        for change_id, decision in required.items()
+        if decision == "accepted"
+        and by_id[change_id].change_type == "entity_added"
+        and by_id[change_id].entity.type == "class"
+    }
+    if rejected or accepting_classes:
+        parents = ReviewParents(items, hierarchy)
+        before = current_marks(items)
+        after = before | {change_id: entry.decision for change_id, entry in inputs.items()}
+        orphan_iris = parents.orphaned_by_rejection(before, after, rejected)
+        if accepting_classes:
+            eligibility = eligible_changes(
+                items,
+                hierarchy,
+                {change_id for change_id, value in after.items() if value == "accepted"},
+                parents,
+            )
+            acceptance_orphans = accepting_classes & eligibility.needs_parent
+        orphans = [parents.describe(iri, after) for iri in sorted(orphan_iris | acceptance_orphans)]
+
     return DecisionPlan(
         inputs=inputs,
         closure=closure,
@@ -132,4 +199,7 @@ def plan_decisions(
             current_decision(by_id[change_id]) in ("accepted", "rejected") for change_id in inputs
         ),
         multi_parent_entities=len(shared_entities),
+        orphans=orphans,
+        acceptance_orphans=acceptance_orphans,
+        preview_only=[item for change_id, item in preview_only.items() if change_id not in inputs],
     )

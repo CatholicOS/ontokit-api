@@ -201,6 +201,7 @@ class CompareItem:
     depends_on_ids: tuple[str, ...] = ()
     decision: DecisionMark | None = None
     supersedes: SupersededDecision | None = None
+    needs_parent: bool = False
 
     def needs_renewal(self) -> bool:
         return self.supersedes is not None or (

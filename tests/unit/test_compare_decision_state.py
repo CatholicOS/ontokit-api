@@ -18,6 +18,7 @@ from tests.unit.test_compare_decisions import (
     DRAFT,
     ORIGINAL,
     PROJECT_ID,
+    _change,
     _decide,
     _item,
     _listing,
@@ -93,6 +94,7 @@ def test_apply_keeps_499_accepted_changes_when_one_proposal_is_superseded(
         "stale": 0,
         "superseded": 1,
         "dependency_left_out": 0,
+        "needs_parent": 0,
     }
     pull_requests.assert_awaited_once()
 
@@ -111,7 +113,10 @@ def test_dependency_edit_stales_marks_and_needs_renewal_selects_live_rows(
     pull_requests: AsyncMock,
 ) -> None:
     client, db = authed_client
-    draft = DRAFT + b':Lease a owl:Class ; rdfs:label "Lease"@en . :Contract rdfs:seeAlso :Lease .'
+    draft = (
+        DRAFT
+        + b':Lease a owl:Class ; rdfs:subClassOf :Party ; rdfs:label "Lease"@en . :Contract rdfs:seeAlso :Lease .'
+    )
     _commit(git, draft)
     first = _listing(client)
     old_label = next(i for i in first["items"] if i["after"]["value"] == "Lease")
@@ -127,7 +132,7 @@ def test_dependency_edit_stales_marks_and_needs_renewal_selects_live_rows(
         first,
         [
             {"change_id": i["change_id"], "decision": "accepted"}
-            for i in (old_label, edge, french, spanish)
+            for i in (old_label, edge, french, spanish, _change(first, "Lease", "parent_added"))
         ],
     )
 
@@ -142,12 +147,17 @@ def test_dependency_edit_stales_marks_and_needs_renewal_selects_live_rows(
     assert marks[edge["change_id"]]["state"] == "stale"
     assert marks[french["change_id"]]["state"] == "current"
     renewal = _listing(client, decision="needs_renewal")
-    assert {i["change_id"] for i in renewal["items"]} == {edge["change_id"], new["change_id"]}
+    assert {i["change_id"] for i in renewal["items"]} == {
+        edge["change_id"],
+        new["change_id"],
+        _change(first, "Lease", "parent_added")["change_id"],
+    }
     filters = {"base": "main", "head": "draft", "decision": "needs_renewal"}
     tree = client.get(f"{COMPARE}/tree", params=filters)
     assert tree.status_code == 200, tree.text
-    (row,) = tree.json()["nodes"]
-    assert (row["counts"]["matching"], row["counts"]["undecided"]) == (2, 1)
+    counts = [row["counts"] for row in tree.json()["nodes"]]
+    assert sum(row["matching"] for row in counts) == 3
+    assert sum(row["undecided"] for row in counts) == 1
     next_edge = client.get(f"{COMPARE}/next", params={**filters, "change_type": "edge_added"})
     assert next_edge.json()["change"]["decision"]["state"] == "stale"
     preview = {
@@ -161,8 +171,8 @@ def test_dependency_edit_stales_marks_and_needs_renewal_selects_live_rows(
     assert (scoped["will_change"], scoped["will_overwrite"]) == (1, 1)
     response = client.post(APPLY, json=_target(renewal))
     assert response.status_code == 201, response.text
-    assert response.json()["applied"] == 2  # French label and the still-current declaration.
-    assert response.json()["left_out"]["stale"] == 2
+    assert response.json()["applied"] == 1  # French label. The former parent mark is stale.
+    assert response.json()["left_out"]["stale"] == 3
     pull_requests.assert_awaited_once()
 
 
@@ -186,7 +196,7 @@ def test_apply_leaves_out_a_current_acceptance_with_an_unaccepted_dependency(
     pull_requests: AsyncMock,
 ) -> None:
     client, _ = authed_client
-    _commit(git, DRAFT + b':Lease a owl:Class ; rdfs:label "Lease"@en .')
+    _commit(git, DRAFT + b':Lease a owl:Class ; rdfs:subClassOf :Party ; rdfs:label "Lease"@en .')
     listing = _listing(client)
     label = next(i for i in listing["items"] if i["after"]["value"] == "Lease")
     _decide(
@@ -194,7 +204,7 @@ def test_apply_leaves_out_a_current_acceptance_with_an_unaccepted_dependency(
         listing,
         [
             {"change_id": i["change_id"], "decision": "accepted"}
-            for i in (label, _item(listing, "fr"))
+            for i in (label, _item(listing, "fr"), _change(listing, "Lease", "parent_added"))
         ],
     )
     # Closure accepted the declaration with its dependent. Reset it to exercise apply's guard.
@@ -202,7 +212,7 @@ def test_apply_leaves_out_a_current_acceptance_with_an_unaccepted_dependency(
     response = client.post(APPLY, json=_target(listing))
     assert response.status_code == 201, response.text
     assert response.json()["applied"] == 1
-    assert response.json()["left_out"]["dependency_left_out"] == 1
+    assert response.json()["left_out"]["dependency_left_out"] == 2
     pull_requests.assert_awaited_once()
 
 
@@ -215,7 +225,7 @@ def test_next_preserves_dependency_state_and_replacement_metadata_on_warm_reads(
     from unittest.mock import MagicMock
 
     client, db = authed_client
-    _commit(git, DRAFT + b':Lease a owl:Class ; rdfs:label "Lease"@en .')
+    _commit(git, DRAFT + b':Lease a owl:Class ; rdfs:subClassOf :Party ; rdfs:label "Lease"@en .')
     listing = _listing(client)
     label = next(item for item in listing["items"] if item["after"]["value"] == "Lease")
     old = _item(listing, "es")
@@ -224,12 +234,17 @@ def test_next_preserves_dependency_state_and_replacement_metadata_on_warm_reads(
         listing,
         [
             {"change_id": label["change_id"], "decision": "accepted"},
+            {
+                "change_id": _change(listing, "Lease", "parent_added")["change_id"],
+                "decision": "accepted",
+            },
             {"change_id": old["change_id"], "decision": "accepted", "edited_value": "Convenio"},
         ],
     )
     _commit(
         git,
-        DRAFT.replace(b'"Contrato"', b'"Nuevo"') + b':Lease a owl:Class ; rdfs:label "Lease"@en .',
+        DRAFT.replace(b'"Contrato"', b'"Nuevo"')
+        + b':Lease a owl:Class ; rdfs:subClassOf :Party ; rdfs:label "Lease"@en .',
     )
     listing = _listing(client)
     new = _item(listing, "es")

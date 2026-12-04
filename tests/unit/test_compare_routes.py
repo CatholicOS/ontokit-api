@@ -480,6 +480,8 @@ def test_review_tree_counts_follow_the_compare_ledger_revision(
             "self_accepted": 0,
             "self_rejected": 0,
             "self_ai": 0,
+            "needs_parent": 1,
+            "self_needs_parent": 0,
         }
         assert overlay.await_count == 2
 
