@@ -466,3 +466,35 @@ def test_dependent_change_needs_its_entity(
     assert response.status_code == 422
     assert response.json()["detail"]["missing_entity_changes"] == [label["depends_on"]]
     pull_requests.assert_not_awaited()
+
+
+@pytest.mark.parametrize("moved_branch", ["main", "draft"])
+@pytest.mark.usefixtures("project", "store")
+def test_apply_requires_reconfirming_marks_after_either_ref_moves(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+    pull_requests: AsyncMock,
+    moved_branch: str,
+) -> None:
+    client, _ = authed_client
+    first = _listing(client)
+    change_id = _item(first, "es")["change_id"]
+    _decide(client, first, [{"change_id": change_id, "decision": "accepted"}])
+
+    git.commit_changes(
+        project_id=PROJECT_ID,
+        ontology_content=(ORIGINAL if moved_branch == "main" else DRAFT)
+        + b':Party rdfs:comment "New unrelated note" .',
+        filename="ontology.ttl",
+        message="Move a reviewed ref",
+        branch_name=moved_branch,
+    )
+    current = _listing(client)
+    assert client.post(APPLY, json=_target(current)).status_code == 409
+    pull_requests.assert_not_awaited()
+    assert _item(current, "es")["decision"]["stale"] is True
+    stored = client.get(DECISIONS, params={"base": "main", "head": "draft"}).json()["items"]
+    assert stored[0]["stale"] is True
+
+    _decide(client, current, [{"change_id": change_id, "decision": "accepted"}])
+    assert client.post(APPLY, json=_target(current)).status_code == 201

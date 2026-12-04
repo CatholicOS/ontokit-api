@@ -214,7 +214,9 @@ async def compare_refs(
     """
     comparison = await _comparison(project_id, db, git, user, base, head)
     marks = await CompareDecisionService(db).load(project_id, base, head)
-    items = CompareDecisionService.apply(comparison.items, marks, comparison.head_sha)
+    items = CompareDecisionService.apply(
+        comparison.items, marks, comparison.base_sha, comparison.head_sha
+    )
 
     filters = CompareFilters(
         change_type=change_type or (),
@@ -330,7 +332,9 @@ async def set_decisions_by_filter(
     """Set one decision on every change matching the filters, such as all Spanish labels."""
     comparison = await _decision_target(project_id, db, git, user, request)
     marks = await CompareDecisionService(db).load(project_id, request.base, request.head)
-    items = CompareDecisionService.apply(comparison.items, marks, comparison.head_sha)
+    items = CompareDecisionService.apply(
+        comparison.items, marks, comparison.base_sha, comparison.head_sha
+    )
     wanted = request.filters
     filters = CompareFilters(
         change_type=wanted.change_type,
@@ -377,7 +381,7 @@ async def list_decisions(
                 updated_at=mark.updated_at.isoformat() if mark.updated_at else None,
                 base_sha=mark.base_sha,
                 head_sha=mark.head_sha,
-                stale=mark.head_sha != comparison.head_sha,
+                stale=(mark.base_sha, mark.head_sha) != (comparison.base_sha, comparison.head_sha),
                 orphaned=mark.change_id in orphaned,
             )
             for mark in sorted(marks, key=lambda m: m.change_id)
@@ -436,8 +440,15 @@ async def apply_accepted_changes(
             "Applying changes needs a project whose ontology is stored as Turtle",
         )
     marks = await CompareDecisionService(db).load(project_id, request.base, request.head)
-    items = CompareDecisionService.apply(comparison.items, marks, comparison.head_sha)
+    items = CompareDecisionService.apply(
+        comparison.items, marks, comparison.base_sha, comparison.head_sha
+    )
     accepted = [i for i in items if i.decision and i.decision.decision == "accepted"]
+    if any(item.decision and item.decision.stale for item in accepted):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "The compared refs moved since some changes were accepted. Review those changes again.",
+        )
     if not accepted:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "No changes are accepted")
     accepted_ids = {item.change_id for item in accepted}

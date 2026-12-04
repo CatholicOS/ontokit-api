@@ -160,7 +160,7 @@ class DecisionMark:
     comment: str | None = None
     user_id: str | None = None
     updated_at: str | None = None
-    # True when the mark was made against an older head commit.
+    # True when the mark was made against a different base or head commit.
     stale: bool = False
 
 

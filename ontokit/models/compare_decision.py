@@ -26,8 +26,8 @@ class CompareDecision(Base):
 
     Marks key on the refs as the client named them (usually branch names), so
     they survive new commits on the head. ``base_sha`` and ``head_sha`` record
-    the commits the reviewer saw; a mark whose ``head_sha`` differs from the
-    current head is stale, and one whose change no longer exists is orphaned.
+    the commits the reviewer saw; a mark is stale when either commit differs from the
+    reviewed snapshot, and one whose change no longer exists is orphaned.
     """
 
     __tablename__ = "compare_decisions"

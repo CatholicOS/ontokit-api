@@ -82,7 +82,7 @@ class CompareDecisionService:
 
     @staticmethod
     def apply(
-        items: Sequence[CompareItem], marks: Sequence[CompareDecision], head_sha: str
+        items: Sequence[CompareItem], marks: Sequence[CompareDecision], base_sha: str, head_sha: str
     ) -> list[CompareItem]:
         """Return items carrying their marks; items without one are returned as-is."""
         by_change = {mark.change_id: mark for mark in marks}
@@ -98,7 +98,7 @@ class CompareDecisionService:
                 comment=mark.comment,
                 user_id=mark.user_id,
                 updated_at=mark.updated_at.isoformat() if mark.updated_at else None,
-                stale=mark.head_sha != head_sha,
+                stale=(mark.base_sha, mark.head_sha) != (base_sha, head_sha),
             )
             merged.append(replace(item, decision=decision))
         return merged

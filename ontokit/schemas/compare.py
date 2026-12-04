@@ -112,7 +112,7 @@ class CompareDecisionMark(BaseModel):
     user_id: str | None = None
     updated_at: str | None = None
     stale: bool = Field(
-        default=False, description="The mark was made against an older head commit."
+        default=False, description="The mark was made against a different base or head commit."
     )
 
 
