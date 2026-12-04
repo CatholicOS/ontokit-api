@@ -70,17 +70,25 @@ class CompareDecisionService:
     def __init__(self, db: AsyncSession) -> None:
         self._db = db
 
-    async def load(self, project_id: UUID, base_ref: str, head_ref: str) -> list[CompareDecision]:
-        rows = await self._db.scalars(
-            select(CompareDecision)
-            .where(
-                CompareDecision.project_id == project_id,
-                CompareDecision.base_ref == base_ref,
-                CompareDecision.head_ref == head_ref,
-            )
-            .execution_options(populate_existing=True)
+    async def load(
+        self,
+        project_id: UUID,
+        base_ref: str,
+        head_ref: str,
+        *,
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> list[CompareDecision]:
+        query = select(CompareDecision).where(
+            CompareDecision.project_id == project_id,
+            CompareDecision.base_ref == base_ref,
+            CompareDecision.head_ref == head_ref,
         )
-        return list(rows)
+        if cursor is not None:
+            query = query.where(CompareDecision.change_id > cursor)
+        if limit is not None:
+            query = query.order_by(CompareDecision.change_id).limit(limit)
+        return list(await self._db.scalars(query.execution_options(populate_existing=True)))
 
     @staticmethod
     def apply(

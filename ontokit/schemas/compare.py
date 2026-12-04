@@ -175,6 +175,7 @@ class DecisionListResponse(BaseModel):
     base_sha: str
     head_sha: str
     items: list[StoredDecision]
+    next_cursor: str | None = None
 
 
 CompareItem.model_rebuild()

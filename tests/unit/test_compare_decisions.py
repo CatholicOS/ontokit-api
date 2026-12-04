@@ -689,3 +689,19 @@ def test_apply_refuses_a_mark_rejected_during_materialization(
     assert response.status_code == 409
     pull_requests.assert_not_awaited()
     assert [b.name for b in git.list_branches(PROJECT_ID)] == ["draft", "main"]
+
+
+@pytest.mark.usefixtures("project", "git", "store")
+def test_stored_decisions_can_be_paged_in_stable_id_order(
+    authed_client: tuple[TestClient, AsyncMock],
+) -> None:
+    client, _ = authed_client
+    listing = _listing(client)
+    ids = sorted(i["change_id"] for i in listing["items"])
+    _decide(client, listing, [{"change_id": i, "decision": "accepted"} for i in ids])
+    params = {"base": "main", "head": "draft", "limit": 2}
+    first = client.get(DECISIONS, params=params).json()
+    assert [i["change_id"] for i in first["items"]] == ids[:2]
+    second = client.get(DECISIONS, params={**params, "cursor": first["next_cursor"]}).json()
+    assert [i["change_id"] for i in second["items"]] == ids[2:]
+    assert second["next_cursor"] is None

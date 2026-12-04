@@ -394,10 +394,15 @@ async def list_decisions(
     user: OptionalUser,
     base: Annotated[_Ref, Query()],
     head: Annotated[_Ref, Query()],
+    limit: int = Query(default=100, ge=1, le=MAX_COMPARE_PAGE),
+    cursor: str | None = Query(default=None, pattern=r"^[0-9a-f]{32}$"),
 ) -> DecisionListResponse:
-    """List every stored mark for the pair, flagging stale and orphaned ones."""
+    """List stored marks in change ID order, flagging stale and orphaned ones."""
     comparison = await _comparison(project_id, db, git, user, base, head)
-    marks = await CompareDecisionService(db).load(project_id, base, head)
+    rows = await CompareDecisionService(db).load(
+        project_id, base, head, cursor=cursor, limit=limit + 1
+    )
+    marks = rows[:limit]
     orphaned = set(CompareDecisionService.orphaned(comparison.items, marks))
     return DecisionListResponse(
         base=base,
@@ -417,8 +422,9 @@ async def list_decisions(
                 stale=(mark.base_sha, mark.head_sha) != (comparison.base_sha, comparison.head_sha),
                 orphaned=mark.change_id in orphaned,
             )
-            for mark in sorted(marks, key=lambda m: m.change_id)
+            for mark in marks
         ],
+        next_cursor=marks[-1].change_id if len(rows) > limit else None,
     )
 
 
