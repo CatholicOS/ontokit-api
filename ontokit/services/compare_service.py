@@ -482,14 +482,185 @@ class _Canonicalizer:
         return _Value("iri", str(node), None, None)
 
 
+# A blank node inside an unrooted component, or the rendered key of any other object.
+_ComponentObject = BNode | str
+_Component = list[tuple[BNode, str, _ComponentObject]]
+# Bounds on exact matching of unrooted components; past them, compare refuses.
+_MAX_UNROOTED_NODES = 500
+_MAX_PINNED_CANDIDATES = 4
+
+
+def _digest(*parts: str) -> str:
+    return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()
+
+
+def _unrooted_components(
+    graph: Graph, canon: _Canonicalizer, orphans: set[BNode]
+) -> list[_Component]:
+    """Split blank nodes no named statement reaches into connected components.
+
+    Each triple keeps its subject, its predicate, and either an in-component
+    blank node or a rendered key for any other object, so two components can
+    be matched exactly.
+    """
+    nodes = set(orphans)
+    for node in orphans:
+        nodes.update(
+            o for o in graph.objects(node) if isinstance(o, BNode) and o not in canon.visited
+        )
+    neighbours: dict[BNode, set[BNode]] = {node: set() for node in nodes}
+    triples: dict[BNode, list[tuple[BNode, str, _ComponentObject]]] = defaultdict(list)
+    for node in orphans:
+        for predicate, obj in graph.predicate_objects(node):
+            key: _ComponentObject
+            if isinstance(obj, BNode) and obj in nodes:
+                key = obj
+                neighbours[node].add(obj)
+                neighbours[obj].add(node)
+            elif isinstance(obj, BNode):
+                key = "[" + canon.blank(obj)
+            else:
+                key = obj.n3()
+            triples[node].append((node, str(predicate), key))
+    components: list[_Component] = []
+    seen: set[BNode] = set()
+    for start in nodes:
+        if start in seen:
+            continue
+        seen.add(start)
+        pending, members = [start], []
+        while pending:
+            current = pending.pop()
+            members.append(current)
+            for other in neighbours[current] - seen:
+                seen.add(other)
+                pending.append(other)
+        if len(members) > _MAX_UNROOTED_NODES:
+            raise ValueError("An unrooted cyclic blank-node component is too large to compare")
+        components.append([t for member in members for t in triples[member]])
+    return components
+
+
+def _component_nodes(component: _Component) -> set[BNode]:
+    nodes = {s for s, _, _ in component}
+    nodes.update(o for _, _, o in component if isinstance(o, BNode))
+    return nodes
+
+
+def _refine(component: _Component, color: dict[BNode, str]) -> dict[BNode, str]:
+    """Refine node colors by neighbour colors until the partition stops splitting."""
+    outgoing: dict[BNode, list[tuple[str, _ComponentObject]]] = defaultdict(list)
+    incoming: dict[BNode, list[tuple[str, BNode]]] = defaultdict(list)
+    for s, p, o in component:
+        outgoing[s].append((p, o))
+        if isinstance(o, BNode):
+            incoming[o].append((p, s))
+    classes = len(set(color.values()))
+    while True:
+        color = {
+            node: _digest(
+                current,
+                *sorted(
+                    f">{p} {color[o] if isinstance(o, BNode) else o}" for p, o in outgoing[node]
+                ),
+                *sorted(f"<{p} {color[s]}" for p, s in incoming[node]),
+            )
+            for node, current in color.items()
+        }
+        refined = len(set(color.values()))
+        if refined == classes:
+            return color
+        classes = refined
+
+
+def _component_colors(component: _Component) -> dict[BNode, str]:
+    return _refine(component, dict.fromkeys(_component_nodes(component), ""))
+
+
+def _component_key(colors: dict[BNode, str]) -> str:
+    return _digest(*sorted(colors.values()))
+
+
+def _same_component(
+    base: _Component,
+    base_colors: dict[BNode, str],
+    head: _Component,
+    head_colors: dict[BNode, str],
+) -> bool:
+    """Prove two components isomorphic with an explicit, verified node mapping.
+
+    Stable color refinement fixes most nodes. One remaining symmetric node in
+    the base is pinned against each candidate in the head; the mapping must
+    then be complete and carry every triple. Otherwise the answer is no, so a
+    caller refuses rather than guesses.
+    """
+
+    def verified(old: dict[BNode, str], new: dict[BNode, str]) -> bool:
+        by_color = {color: node for node, color in new.items()}
+        if len(by_color) != len(new) or len(set(old.values())) != len(old):
+            return False
+        if set(by_color) != set(old.values()):
+            return False
+        mapping = {node: by_color[color] for node, color in old.items()}
+        moved = {(mapping[s], p, mapping[o] if isinstance(o, BNode) else o) for s, p, o in base}
+        return len(base) == len(head) and moved == set(head)
+
+    if verified(base_colors, head_colors):
+        return True
+    groups: dict[str, list[BNode]] = defaultdict(list)
+    for node, color in base_colors.items():
+        groups[color].append(node)
+    symmetric = [nodes for nodes in groups.values() if len(nodes) > 1]
+    if not symmetric:
+        return False
+    pinned = min(symmetric, key=len)[0]
+    target = base_colors[pinned]
+    old = _refine(base, {**base_colors, pinned: _digest(target, "!")})
+    candidates = [node for node, color in head_colors.items() if color == target]
+    for candidate in candidates[:_MAX_PINNED_CANDIDATES]:
+        new = _refine(head, {**head_colors, candidate: _digest(target, "!")})
+        if verified(old, new):
+            return True
+    return False
+
+
+def _same_unrooted(base: list[_Component], head: list[_Component]) -> bool:
+    """Return whether two graphs' unrooted components match one to one."""
+    if len(base) != len(head):
+        return False
+    waiting: dict[str, list[tuple[_Component, dict[BNode, str]]]] = defaultdict(list)
+    for component in head:
+        colors = _component_colors(component)
+        waiting[_component_key(colors)].append((component, colors))
+    for component in base:
+        colors = _component_colors(component)
+        candidates = waiting.get(_component_key(colors), [])
+        for index, (other, other_colors) in enumerate(candidates):
+            if _same_component(component, colors, other, other_colors):
+                del candidates[index]
+                break
+        else:
+            return False
+    return True
+
+
 def canonical_statements(
-    graph: Graph, *, blank_roots: dict[_Statement, BNode] | None = None
+    graph: Graph,
+    *,
+    blank_roots: dict[_Statement, BNode] | None = None,
+    duplicates: Counter[_Statement] | None = None,
+    unrooted: list[_Component] | None = None,
 ) -> set[_Statement]:
     """Return the graph's statements with blank nodes replaced by their content.
 
     Statements about a blank node fold into the named statement that refers to
     it. A blank node no statement refers to (an ``owl:AllDisjointClasses``
     axiom, for example) becomes one statement on a synthetic axiom IRI.
+
+    Without ``duplicates`` and ``unrooted`` the function refuses structures it
+    cannot represent. With them, it counts repeated blank-valued statements and
+    collects unrooted cyclic components instead, so the caller can refuse only
+    when those structures differ between two graphs.
     """
     canon = _Canonicalizer(graph)
     statements: set[_Statement] = set()
@@ -504,7 +675,11 @@ def canonical_statements(
         value = canon.value(o)
         statement = _Statement(str(s), str(p), value)
         if value.kind == "blank" and statement in statements:
-            raise ValueError("Cannot compare multiple indistinguishable blank nodes on one edge")
+            if duplicates is None:
+                raise ValueError(
+                    "Cannot compare multiple indistinguishable blank nodes on one edge"
+                )
+            duplicates[statement] += 1
         statements.add(statement)
         if blank_roots is not None and isinstance(o, BNode):
             blank_roots[statement] = o
@@ -513,12 +688,19 @@ def canonical_statements(
         axiom_iri = AXIOM_IRI_PREFIX + hashlib.sha256(text.encode()).hexdigest()[:24]
         statement = _Statement(axiom_iri, "", _Value("blank", text, None, None))
         if statement in statements:
-            raise ValueError("Cannot compare multiple indistinguishable blank nodes at axiom roots")
+            if duplicates is None:
+                raise ValueError(
+                    "Cannot compare multiple indistinguishable blank nodes at axiom roots"
+                )
+            duplicates[statement] += 1
         statements.add(statement)
         if blank_roots is not None:
             blank_roots[statement] = root
-    if blank_subjects - canon.visited:
-        raise ValueError("Cannot compare an unrooted cyclic blank-node component")
+    orphans = blank_subjects - canon.visited
+    if orphans:
+        if unrooted is None:
+            raise ValueError("Cannot compare an unrooted cyclic blank-node component")
+        unrooted.extend(_unrooted_components(graph, canon, orphans))
     return statements
 
 
@@ -737,8 +919,22 @@ def compare_graphs(base: Graph, head: Graph, *, max_changes: int | None = None) 
     """Compute every entity-level change from ``base`` to ``head``."""
     base_blank_roots: dict[_Statement, BNode] = {}
     head_blank_roots: dict[_Statement, BNode] = {}
-    base_statements = canonical_statements(base, blank_roots=base_blank_roots)
-    head_statements = canonical_statements(head, blank_roots=head_blank_roots)
+    base_duplicates: Counter[_Statement] = Counter()
+    head_duplicates: Counter[_Statement] = Counter()
+    base_unrooted: list[_Component] = []
+    head_unrooted: list[_Component] = []
+    base_statements = canonical_statements(
+        base, blank_roots=base_blank_roots, duplicates=base_duplicates, unrooted=base_unrooted
+    )
+    head_statements = canonical_statements(
+        head, blank_roots=head_blank_roots, duplicates=head_duplicates, unrooted=head_unrooted
+    )
+    # Repeated or cyclic anonymous structures cannot be shown as review items.
+    # Refuse only when they change, so an unchanged quirk never blocks review.
+    if base_duplicates != head_duplicates:
+        raise ValueError("Cannot compare a change to repeated indistinguishable blank nodes")
+    if (base_unrooted or head_unrooted) and not _same_unrooted(base_unrooted, head_unrooted):
+        raise ValueError("Cannot compare a change to an unrooted cyclic blank-node component")
     retained_roots = [
         (base_root, head_blank_roots[statement])
         for statement, base_root in base_blank_roots.items()
@@ -1281,14 +1477,19 @@ def _match_blank_nodes(
             if len(old_children) != len(new_children):
                 raise ApplyError("An unchanged blank-node anchor has different descendants")
             if len(old_children) > 1:
-                old_by_text = {base_canon.blank(node): node for node in old_children}
-                new_by_text = {head_canon.blank(node): node for node in new_children}
-                if (
-                    len(old_by_text) != len(old_children)
-                    or old_by_text.keys() != new_by_text.keys()
-                ):
-                    raise ApplyError("Cannot match indistinguishable blank-node descendants")
-                pending.extend((node, new_by_text[text]) for text, node in old_by_text.items())
+                # Siblings with equal renderings are interchangeable: pair them in order.
+                old_by_text: dict[str, list[BNode]] = defaultdict(list)
+                new_by_text: dict[str, list[BNode]] = defaultdict(list)
+                for node in old_children:
+                    old_by_text[base_canon.blank(node)].append(node)
+                for node in new_children:
+                    new_by_text[head_canon.blank(node)].append(node)
+                if {t: len(n) for t, n in old_by_text.items()} != {
+                    t: len(n) for t, n in new_by_text.items()
+                }:
+                    raise ApplyError("An unchanged blank-node anchor has different descendants")
+                for text, olds in old_by_text.items():
+                    pending.extend(zip(olds, new_by_text[text], strict=True))
             else:
                 pending.append((old_children[0], new_children[0]))
     return mapped
@@ -1317,6 +1518,19 @@ def apply_accepted(base: Graph, head: Graph, accepted: Sequence[CompareItem]) ->
 
     has_blanks = any(item.after and item.after.kind == "blank" for item in accepted)
     fresh = _retained_blank_nodes(result, head, base_index, head_index) if has_blanks else {}
+    # Repeated identical structures have no unique match in the base, so a new
+    # reference into one cannot be pointed at the right retained copy.
+    repeated = (
+        {
+            subject
+            for carriers in head_index.values()
+            if len(carriers) > 1
+            for carrier in carriers
+            for subject, _, _ in _closure(head, carrier[2])
+        }
+        if has_blanks
+        else set()
+    )
     for item in accepted:
         edited = item.decision.edited_value if item.decision else None
         if edited is not None:
@@ -1328,5 +1542,12 @@ def apply_accepted(base: Graph, head: Graph, accepted: Sequence[CompareItem]) ->
         carriers = head_index.get(_statement(item, item.after))
         if not carriers:
             raise ApplyError(f"Change {item.change_id} is not in the head graph")
+        if repeated and len(carriers) == 1:
+            reached = {subject for subject, _, _ in _closure(head, carriers[0][2])}
+            if reached & repeated:
+                raise ApplyError(
+                    f"Change {item.change_id} refers to a blank-node structure "
+                    "that the base holds more than once, so it cannot be applied"
+                )
         _copy(head, result, carriers[0], fresh)
     return result
