@@ -45,6 +45,7 @@ from ontokit.schemas.compare import (
     CompareSummary,
     CompareTreeResponse,
     CompareValue,
+    DecisionCascade,
     DecisionClosureMark,
     DecisionFilter,
     DecisionListResponse,
@@ -815,7 +816,65 @@ def _require_reversal_confirmation(plan: DecisionPlan, reverse_rejections: bool)
         )
 
 
-def _orphan_conflict(plan: DecisionPlan) -> HTTPException:
+def _cascade_plan(
+    items: list[CompareItemData],
+    hierarchy: CompareHierarchy,
+    direct: list[DecisionInput],
+    plan: DecisionPlan,
+) -> DecisionPlan | None:
+    """Re-plan a selection with ``reject_descendants``; None when it cannot resolve."""
+    if (
+        not plan.orphans
+        or plan.acceptance_orphans
+        or any(not orphan.added_in_draft for orphan in plan.orphans)
+    ):
+        return None
+    parents = ReviewParents(items, hierarchy)
+    roots = {orphan.iri for orphan in plan.orphans}
+    cascade = roots | parents.descendants(roots, added_only=True)
+    direct_ids = {entry.change_id for entry in direct}
+    return _decision_plan(
+        items,
+        hierarchy,
+        [
+            *direct,
+            *(
+                DecisionInput(parents.added[iri], "rejected")
+                for iri in sorted(cascade)
+                if parents.added[iri] not in direct_ids
+            ),
+        ],
+    )
+
+
+def _cascade_summary(
+    items: list[CompareItemData],
+    hierarchy: CompareHierarchy,
+    direct: list[DecisionInput],
+    plan: DecisionPlan,
+) -> tuple[DecisionPlan, DecisionCascade] | None:
+    """Count what the cascade writes beyond the plan, and which stored marks it replaces."""
+    try:
+        cascaded = _cascade_plan(items, hierarchy, direct, plan)
+    except HTTPException:
+        return None
+    if cascaded is None or cascaded.orphans:
+        return None
+    by_id = {item.change_id: item for item in items}
+    extra = [by_id[key] for key in cascaded.inputs.keys() - plan.inputs.keys()]
+    summary = DecisionCascade.model_validate(
+        {
+            "changes": len(extra),
+            "will_overwrite": {
+                "accepted": sum(current_decision(item) == "accepted" for item in extra),
+                "rejected": sum(current_decision(item) == "rejected" for item in extra),
+            },
+        }
+    )
+    return cascaded, summary
+
+
+def _orphan_conflict(plan: DecisionPlan, cascade: DecisionCascade | None = None) -> HTTPException:
     return HTTPException(
         status.HTTP_409_CONFLICT,
         {
@@ -823,18 +882,24 @@ def _orphan_conflict(plan: DecisionPlan) -> HTTPException:
             "orphans": [
                 DecisionOrphan.model_validate(orphan).model_dump() for orphan in plan.orphans
             ],
+            "cascade": cascade.model_dump() if cascade is not None else None,
         },
     )
 
 
 def _require_orphan_policy(
-    plan: DecisionPlan, request: BulkDecisionRequest | DecisionSetRequest
+    plan: DecisionPlan,
+    request: BulkDecisionRequest | DecisionSetRequest,
+    items: list[CompareItemData],
+    hierarchy: CompareHierarchy,
+    direct: list[DecisionInput],
 ) -> None:
     if plan.orphans and (
         request.orphan_policy is None
         or (plan.acceptance_orphans and request.orphan_policy != "reparent")
     ):
-        raise _orphan_conflict(plan)
+        summary = _cascade_summary(items, hierarchy, direct, plan)
+        raise _orphan_conflict(plan, summary[1] if summary else None)
 
 
 def _invalid_parent(message: str) -> HTTPException:
@@ -1102,25 +1167,20 @@ async def _write_decision_plan(
                 project_id, db, git, user, request, comparison, items, plan, direct_ids
             )
         if policy == "reject_descendants":
-            if any(not orphan.added_in_draft for orphan in plan.orphans):
+            summary = _cascade_summary(items, comparison.hierarchy, direct, plan)
+            if summary is None:
                 raise _orphan_conflict(plan)
-            parents = ReviewParents(items, comparison.hierarchy)
-            roots = {orphan.iri for orphan in plan.orphans}
-            cascade = roots | parents.descendants(roots, added_only=True)
-            plan = _decision_plan(
-                items,
-                comparison.hierarchy,
-                [
-                    *direct,
-                    *(
-                        DecisionInput(parents.added[iri], "rejected")
-                        for iri in sorted(cascade)
-                        if parents.added[iri] not in direct_ids
-                    ),
-                ],
-            )
-            if plan.orphans:
-                raise _orphan_conflict(plan)
+            cascaded, cascade = summary
+            if cascade.will_overwrite.accepted and not request.overwrite:
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    {
+                        "code": "count_mismatch",
+                        "will_overwrite": plan.will_overwrite,
+                        "cascade": cascade.model_dump(),
+                    },
+                )
+            plan = cascaded
         if policy == "leave_undecided":
             affected = {key for orphan in plan.orphans for key in orphan.change_ids}
             for item in items:
@@ -1178,6 +1238,11 @@ async def preview_decisions(
         overrides_acceptances=[_preview_mark(item) for item in plan.overrides_acceptances],
         multi_parent_entities=plan.multi_parent_entities,
         orphans=[DecisionOrphan.model_validate(orphan) for orphan in plan.orphans],
+        cascade=(
+            summary[1]
+            if (summary := _cascade_summary(items, comparison.hierarchy, inputs, plan))
+            else None
+        ),
     )
 
 
@@ -1207,7 +1272,7 @@ async def set_decisions(
         await _require_current_refs(git, project_id, request.base, request.head, comparison)
         items = await _marked_items(db, project_id, request.base, request.head, comparison)
         plan = _decision_plan(items, comparison.hierarchy, inputs)
-        _require_orphan_policy(plan, request)
+        _require_orphan_policy(plan, request, items, comparison.hierarchy, inputs)
         return await _write_decision_plan(
             project_id, db, git, user, request, comparison, items, inputs, plan
         )
@@ -1239,7 +1304,7 @@ async def set_decisions_by_filter(
             comment=request.comment,
         )
         plan = _decision_plan(items, comparison.hierarchy, inputs)
-        _require_orphan_policy(plan, request)
+        _require_orphan_policy(plan, request, items, comparison.hierarchy, inputs)
         move_overwrites = {
             current_decision(item)
             for item in plan.closure

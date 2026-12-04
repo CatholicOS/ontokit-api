@@ -169,6 +169,11 @@ type PreviewResponse = {
   overrides_acceptances: AffectedMark[]
   multi_parent_entities: number
   orphans: Orphan[]
+  cascade: Cascade | null
+}
+type Cascade = {
+  changes: number                                  // writes the reject_descendants cascade adds beyond the plan
+  will_overwrite: { accepted: number; rejected: number }  // stored marks those writes replace
 }
 ```
 
@@ -176,11 +181,13 @@ The 200 response describes the current plan and stores no marks. `will_change` c
 
 An orphan has no surviving named `rdfs:subClassOf` parent. Rejection preview keeps surviving base links and unrejected draft links. Rejecting a move as a unit restores its base placement. A class with another surviving parent, or a class whose declaration is itself rejected, is absent from `orphans`. Accept preview checks which base and accepted draft links would enter the pull request. Detection includes changes outside the selection filter.
 
+`cascade` reports what `orphan_policy: "reject_descendants"` would write beyond `will_change`. It is null when there are no orphans, when an orphan is an existing (not draft-added) class, or when the write is an acceptance. `cascade.changes` counts the extra changes. `cascade.will_overwrite.accepted` counts accepted marks the cascade would overturn, and `rejected` counts marks already rejected that the cascade rewrites without changing their decision. The top-level `will_change` and `will_overwrite` do not include the cascade.
+
 `change_ids` contains the live changes on the class in compare order. `added_in_draft` identifies an added declaration. `descendant_count` counts distinct named descendants in the draft hierarchy. `surviving_parents` is empty for every reported orphan. Suggestions list eligible parents of the rejected class first, ordered by IRI with reason `"parent of the rejected class"`, followed by eligible base parents of the orphan with reason `"parent in the base ontology"`. Duplicate suggestions appear once. An empty suggestion list requires an explicit replacement IRI.
 
 ## PUT /compare/decisions
 
-Body `{base, head, base_sha, head_sha, decisions, reverse_rejections?, orphan_policy?, orphan_parent?}`. `decisions` contains 1–500 entries of `{change_id, decision, edited_value?, comment?}`. The ID is 1–32 lowercase hex characters. Use `pending` to clear a decision. `comment` is nullable and at most 4,000 characters. `edited_value` is nullable and at most 10,000 characters. An edit requires `accepted` and an added or changed label, definition, or annotation literal. Language and datatype are retained.
+Body `{base, head, base_sha, head_sha, decisions, reverse_rejections?, orphan_policy?, orphan_parent?, overwrite?}`. On PUT, `overwrite` (default false) only confirms a `reject_descendants` cascade that would overturn accepted marks. `decisions` contains 1–500 entries of `{change_id, decision, edited_value?, comment?}`. The ID is 1–32 lowercase hex characters. Use `pending` to clear a decision. `comment` is nullable and at most 4,000 characters. `edited_value` is nullable and at most 10,000 characters. An edit requires `accepted` and an added or changed label, definition, or annotation literal. Language and datatype are retained.
 
 200 body `{updated: number, closure_applied: number, head_sha?: string}`. `updated` includes all writes, and `closure_applied` counts writes added by closure. `reverse_rejections` defaults to false. An explicit decision can renew a live stale mark. A superseded mark is historical and cannot be selected for a new mark.
 
@@ -194,11 +201,11 @@ PUT and bulk store direct marks and their closure in one database transaction. A
 
 ### Orphan policies for PUT and bulk
 
-When the locked plan reports orphans, a write without a policy returns 409 `{"detail":{"code":"orphans_need_decision","orphans":Orphan[]}}` and changes neither marks nor refs. The client can cancel by making no write. The optional `orphan_parent` is an IRI and requires `"reparent"`.
+When the locked plan reports orphans, a write without a policy returns 409 `{"detail":{"code":"orphans_need_decision","orphans":Orphan[],"cascade":Cascade|null}}` and changes neither marks nor refs. The client can cancel by making no write. The optional `orphan_parent` is an IRI and requires `"reparent"`.
 
 | `orphan_policy` | Effect |
 |---|---|
-| `reject_descendants` | Rejects orphaned draft-added classes, their added descendants reachable through added classes, and the corresponding structural and subject changes. The cascade joins the same mark transaction. If a surviving existing class still needs a resolution, the request returns the orphan conflict. |
+| `reject_descendants` | Rejects orphaned draft-added classes, their added descendants reachable through added classes, and the corresponding structural and subject changes. The cascade joins the same mark transaction. If a surviving existing class still needs a resolution, the request returns the orphan conflict. If the cascade would overturn an accepted mark, the write needs `overwrite: true` (PUT and bulk); otherwise it returns 409 `count_mismatch` and changes nothing. |
 | `reparent` | Uses the explicit target for every orphan or the first suggestion for each orphan. Accepts the replacement placement and its declaration prerequisites. Keeps the rejected original link in the ledger. For a move, the rejected proposal may be removed from the draft to preserve the move as a unit. An already proposed replacement can be accepted in place, and a base link can be restored in the draft. |
 | `leave_undecided` | Keeps the draft classes and their unmarked changes. Resets the orphan's accepted changes outside the rejection closure and move groups to pending. A class with no viable placement carries `needs_parent: true` on its Compare and Next items. The flag follows the comparison and clears when the class gets a viable parent or its declaration is rejected. |
 
@@ -256,6 +263,7 @@ FastAPI HTTP errors have a `detail` field. It is a string unless an object or va
 | 409 | PUT or bulk needs to reverse rejected dependencies. Detail `{code:"closure_rejected", reverses_rejections:ClosureMark[]}`. |
 | 409 | PUT or bulk needs an orphan policy. Detail `{code:"orphans_need_decision", orphans:Orphan[]}`. |
 | 409 | Bulk overwrite count missing or wrong, or a decided move partner is outside the overwrite authorization. Detail `{code:"count_mismatch", will_overwrite:number}`. |
+| 409 | `reject_descendants` would overturn accepted marks and `overwrite` is not true. Detail `{code:"count_mismatch", will_overwrite:number, cascade:Cascade}`. `will_overwrite` is the plan's own count; read `cascade` for the overturned marks. Resend the same write with `overwrite: true`. |
 | 409 | Decision preview, decision write, or revise would change a superseded mark. Detail `{code:"change_superseded", change_id:string, superseded_by:string}`. |
 | 409 | Apply decision snapshot changed, materialization prerequisites fail, or the review branch head changed. String detail, including `"The decisions changed during apply"` for a ledger race. |
 | 413 | Compare compute exceeds the source, changed-statement, or blank-node limits. List also caps serialized pages at 8 MiB, and Tree, Locate, and Next cap serialized responses at 8 MiB. String detail. |
@@ -308,6 +316,18 @@ Errors:
 The repeat returns the same body with `already_existed: true`.
 
 `GET /compare/next` returns `{"change": CompareItem, "path": ["http://example.test/Root","http://example.test/Plant","http://example.test/Moss"]}`. `GET /compare/locate` returns `{"paths":[["http://example.test/Root","http://example.test/Plant","http://example.test/Dog"],["http://example.test/Root","http://example.test/Animal","http://example.test/Dog"]]}`.
+
+### Cascade overwrite guard
+
+Accepted `Parent` and `Child`, then rejected `Parent` with `reject_descendants`:
+
+```json
+PUT /compare/decisions  {"...":"...","decisions":[{"change_id":"<Parent declaration>","decision":"rejected"}],"orphan_policy":"reject_descendants"}
+409 {"detail":{"code":"count_mismatch","will_overwrite":3,
+    "cascade":{"changes":4,"will_overwrite":{"accepted":2,"rejected":0}}}}
+```
+
+The same body with `"overwrite": true` returns 200 and rejects the descendants. The preview returns the same `cascade` object, so the dialog can warn before the write.
 
 ### Recorded orphan policy writes
 
