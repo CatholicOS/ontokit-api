@@ -10,6 +10,9 @@ MAX_TURTLE_PAYLOAD_BYTES = 50 * 1024 * 1024
 # above as the authoritative ontology ceiling.
 MAX_ANONYMOUS_REQUEST_BYTES = MAX_TURTLE_PAYLOAD_BYTES + 64 * 1024
 
+# Allow multipart framing and form metadata around a full-size draft file.
+MAX_DRAFT_REQUEST_BYTES = MAX_TURTLE_PAYLOAD_BYTES + 64 * 1024
+
 # Anonymous sessions are intentionally finite even when individual documents
 # are small. These caps bound Git history growth and cumulative request work.
 MAX_ANONYMOUS_SESSION_COMMITS = 100

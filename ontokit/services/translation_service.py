@@ -221,7 +221,6 @@ class TranslationService:
                 ),
                 created_at=now,
             )
-            self._db.add(record)
             records[language] = record
 
         verified = {
@@ -233,18 +232,24 @@ class TranslationService:
             and result.proposed_value is not None
         }
         if not verified:
+            for record in records.values():
+                self._db.add(record)
             await self._db.commit()
             return TranslationCommitOutcome(commit=None)
-
-        # Allocate and validate every durable record before a graph annotation can reference it.
-        # A flush failure therefore leaves git untouched; a later git failure rolls the rows back.
-        await self._db.flush()
 
         discarded: list[str] = []
         committed: list[str] = []
         commit: CommitInfo | None = None
         try:
             async with branch_write_lock(self._db, self.project_id, branch):
+                # Allocate and validate every durable record before a graph annotation can
+                # reference it. A flush failure therefore leaves git untouched; a later git
+                # failure rolls the rows back. The records join the session only under the
+                # branch lock: writing them locks the project's compare ledger revision
+                # row, and every other writer takes the branch lock first.
+                for record in records.values():
+                    self._db.add(record)
+                await self._db.flush()
                 content = self._git_service.get_file_from_branch(self.project_id, branch, filename)
                 graph = Graph().parse(data=content, format="turtle")
                 subject = URIRef(entity_iri)

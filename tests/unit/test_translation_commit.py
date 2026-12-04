@@ -277,3 +277,24 @@ async def test_translation_landing_queues_one_history_job(
             "main",
             _job_id=f"change-history:{project_id}:main",
         )
+
+
+@pytest.mark.asyncio
+async def test_records_reach_the_session_only_under_the_branch_lock(
+    bare_git_repo: BareOntologyRepository,
+) -> None:
+    """Writing a record locks the project's compare ledger revision row.
+
+    Every other ledger writer takes the branch lock first, so an earlier write
+    here would deadlock against a reviewer's decision on the same branch.
+    """
+    service, db, _git = _service(bare_git_repo, project_id=uuid4())
+    order: list[str] = []
+    db.execute.side_effect = lambda *_a, **_k: order.append("branch_lock")
+    db.add.side_effect = lambda *_a, **_k: order.append("add")
+    db.flush.side_effect = lambda *_a, **_k: order.append("flush")
+
+    outcome = await _apply(service, {"fr": _result("fr", "Personne")})
+
+    assert outcome.commit is not None
+    assert order[:3] == ["branch_lock", "add", "flush"]

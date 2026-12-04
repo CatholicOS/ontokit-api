@@ -50,6 +50,7 @@ from ontokit.services.github_sync import GITHUB_PROJECT_SYNC_TASK, sync_github_p
 from ontokit.services.linter import LintResult, get_linter
 from ontokit.services.normalization_service import NormalizationService
 from ontokit.services.ontology import get_ontology_service
+from ontokit.services.statement_origin_service import StatementOriginService
 from ontokit.services.storage import get_storage_service
 from ontokit.services.translation_jobs import (
     TRANSLATION_ENTITY_MAX_TRIES,
@@ -1641,11 +1642,11 @@ async def sweep_change_history(ctx: dict[str, Any]) -> None:
 
 
 async def purge_generated_entity_ledger(ctx: dict[str, Any]) -> int:
-    """Expire old generation proposals in one transaction."""
+    """Expire old generation and statement proposals in one transaction."""
     async with ctx["session_factory"]() as db:
-        purged = await AIOriginService(db).purge_older_than(
-            settings.llm_generated_entity_retention_days
-        )
+        days = settings.llm_generated_entity_retention_days
+        purged = await AIOriginService(db).purge_older_than(days)
+        purged += await StatementOriginService(db).purge_older_than(days)
         await db.commit()
     return purged
 

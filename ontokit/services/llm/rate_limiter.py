@@ -57,6 +57,10 @@ RATE_LIMITS: dict[str, int | None] = {
 }
 
 
+class RateMeterUnavailable(RuntimeError):
+    """The caller requires metering, but Redis is unavailable."""
+
+
 class RateLimitRedis(Protocol):
     """The slice of an async Redis client the rate limiter uses."""
 
@@ -247,6 +251,8 @@ async def check_rate_limit(
     project_id: str,
     user_id: str,
     role: str,
+    *,
+    fail_open: bool = True,
 ) -> bool:
     """Check whether the user is within their daily rate limit.
 
@@ -257,6 +263,7 @@ async def check_rate_limit(
         project_id: The project UUID string.
         user_id: The authenticated user ID.
         role: The user's role in the project.
+        fail_open: Allow the request on Redis failure. Strict callers get RateMeterUnavailable.
 
     Returns:
         True if the call is within the limit; False if exceeded or blocked.
@@ -281,6 +288,8 @@ async def check_rate_limit(
         await redis.expire(key, 86400, nx=True)
         return current <= limit
     except _REDIS_INFRA_ERRORS as exc:
+        if not fail_open:
+            raise RateMeterUnavailable("Redis rate metering is unavailable") from exc
         # Fail open: if Redis is unavailable, don't block legitimate users.
         # The DB budget layer remains a non-fail-open backstop against runaway spend.
         _alert_fail_open("check_rate_limit", project_id, user_id, exc)

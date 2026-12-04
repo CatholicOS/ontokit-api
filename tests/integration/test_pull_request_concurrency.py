@@ -88,9 +88,7 @@ async def test_retroactive_sync_shares_project_pr_number_lock(
             pull_request_write_locks(db, project_id, {"live", "main"}),
         ):
             max_number = await db.scalar(
-                select(func.max(PullRequest.pr_number)).where(
-                    PullRequest.project_id == project_id
-                )
+                select(func.max(PullRequest.pr_number)).where(PullRequest.project_id == project_id)
             )
             allocation_started.set()
             await asyncio.sleep(0.1)
@@ -122,9 +120,7 @@ async def test_retroactive_sync_shares_project_pr_number_lock(
         git = MagicMock()
         git.get_history.return_value = [commit]
         async with session_factory() as db:
-            await PullRequestService(db, git_service=git)._sync_merge_commits_to_prs(
-                project_id
-            )
+            await PullRequestService(db, git_service=git)._sync_merge_commits_to_prs(project_id)
 
     try:
         await asyncio.wait_for(
@@ -132,12 +128,16 @@ async def test_retroactive_sync_shares_project_pr_number_lock(
             timeout=2,
         )
         rows = (
-            await real_db_session.execute(
-                select(PullRequest)
-                .where(PullRequest.project_id == project_id)
-                .order_by(PullRequest.pr_number)
+            (
+                await real_db_session.execute(
+                    select(PullRequest)
+                    .where(PullRequest.project_id == project_id)
+                    .order_by(PullRequest.pr_number)
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         assert [(row.pr_number, row.source_branch) for row in rows] == [
             (1, "live"),
             (2, "retro"),

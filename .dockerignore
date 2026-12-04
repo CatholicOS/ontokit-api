@@ -14,3 +14,5 @@ PHASE_D_PLAN.md
 CLAUDE.md
 *.md
 !README.md
+scripts/compare_review_smoke_server.py
+scripts/seed_compare_review_smoke.py
