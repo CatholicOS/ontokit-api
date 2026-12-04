@@ -117,7 +117,9 @@ class TestTag:
         removed_edge = _find(result.items, "Party", "edge_removed")
         batch = await _record(session, [spanish, comment, removed_edge])
 
-        tagged = await StatementOriginService(_async(session)).tag(PROJECT_ID, result)
+        tagged = await StatementOriginService(_async(session)).tag(
+            PROJECT_ID, result, head_branch="draft"
+        )
 
         by_id = {i.change_id: i for i in tagged}
         for item in (spanish, comment, removed_edge):
@@ -154,7 +156,9 @@ class TestTag:
     ) -> None:
         spanish = _find(result.items, "Contract", "label_added", "es")
         await _record(session, [spanish], project=OTHER_PROJECT)
-        tagged = await StatementOriginService(_async(session)).tag(PROJECT_ID, result)
+        tagged = await StatementOriginService(_async(session)).tag(
+            PROJECT_ID, result, head_branch="draft"
+        )
         assert _find(tagged, "Contract", "label_added", "es").origin == "human"
 
     async def test_machine_translations_read_ai_unless_rejected(
@@ -212,7 +216,25 @@ class TestTag:
     ) -> None:
         parent = _find(result.items, "Lease", "parent_added")
         batch = await _record(session, [parent])
-        tagged = await StatementOriginService(_async(session)).tag(PROJECT_ID, result)
+        entity_batch = uuid4()
+        session.add(
+            LLMGeneratedEntity(
+                project_id=PROJECT_ID,
+                branch="draft",
+                entity_iri=parent.entity.iri,
+                batch_id=entity_batch,
+                suggestion_type="children",
+                focus_iri=EX + "Contract",
+                label="Lease",
+                model="m",
+                user_id="u",
+            )
+        )
+        session.flush()
+        tagged = await StatementOriginService(_async(session)).tag(
+            PROJECT_ID, result, head_branch="draft"
+        )
+        assert _find(tagged, "Lease", "entity_added").batch_id == str(entity_batch)
         assert _find(tagged, "Lease", "parent_added").batch_id == str(batch)
 
 
@@ -229,7 +251,7 @@ class TestRecordAndPurge:
         ]
         assert {r.source for r in rows} == {"draft_intake"}
 
-    async def test_anonymous_axioms_are_not_recorded(self, session: Session) -> None:
+    async def test_anonymous_axioms_are_recorded_and_tagged(self, session: Session) -> None:
         head = _graph(
             PREFIXES
             + ":A a owl:Class . :B a owl:Class .\n"
@@ -238,8 +260,13 @@ class TestRecordAndPurge:
         base = _graph(PREFIXES + ":A a owl:Class . :B a owl:Class .\n")
         items = compare_graphs(base, head).items
         assert [i.change_type for i in items] == ["axiom_added"]
-        await _record(session, items)
-        assert list(session.scalars(select(AIProposedStatement))) == []
+        batch = await _record(session, items)
+        (row,) = list(session.scalars(select(AIProposedStatement)))
+        assert (row.subject, row.predicate, row.action) == (items[0].entity.iri, "", "add")
+        (tagged,) = await StatementOriginService(_async(session)).tag(
+            PROJECT_ID, CompareResult(items), head_branch="draft"
+        )
+        assert (tagged.origin, tagged.batch_id) == ("ai", str(batch))
 
     async def test_purge_uses_the_callers_transaction(self) -> None:
         db = AsyncMock(spec=AsyncSession)
@@ -294,3 +321,39 @@ class TestMigrationContract:
         assert names.index("drop_table") > max(
             i for i, name in enumerate(names) if name == "drop_index"
         )
+
+
+async def test_same_statement_on_another_branch_does_not_inherit_batch(
+    session: Session, result: CompareResult
+) -> None:
+    item = _find(result.items, "Contract", "label_added", "es")
+    first = await _record(session, [item], branch="draft/first")
+    await _record(session, [item], branch="draft/second")
+    service = StatementOriginService(_async(session))
+
+    own = _find(
+        await service.tag(PROJECT_ID, result, head_branch="draft/first"),
+        "Contract",
+        "label_added",
+        "es",
+    )
+    assert (own.origin, own.batch_id) == ("ai", str(first))
+    human = _find(
+        await service.tag(PROJECT_ID, result, head_branch="main"), "Contract", "label_added", "es"
+    )
+    assert (human.origin, human.batch_id) == ("human", None)
+
+
+async def test_added_parent_is_human_when_ai_parent_remains(session: Session) -> None:
+    base = _graph(PREFIXES + ":A a owl:Class .")
+    draft = _graph(PREFIXES + ":A a owl:Class ; rdfs:subClassOf :B .")
+    expanded = _graph(PREFIXES + ":A a owl:Class ; rdfs:subClassOf :B, :C .")
+    await _record(session, compare_graphs(base, draft).items)
+
+    tagged = await StatementOriginService(_async(session)).tag(
+        PROJECT_ID, compare_graphs(base, expanded), head_branch="draft"
+    )
+    assert {item.after.value: item.origin for item in tagged if item.after is not None} == {
+        EX + "B": "ai",
+        EX + "C": "human",
+    }

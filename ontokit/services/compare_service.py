@@ -130,10 +130,16 @@ class _Value(NamedTuple):
     datatype: str | None
 
 
+StatementSlot = tuple[str, str, str, str | None, str | None]
+
+
 class _Statement(NamedTuple):
     subject: str
     predicate: str
     obj: _Value
+
+    def slot(self) -> StatementSlot:
+        return self.subject, self.predicate, self.obj.kind, self.obj.language, self.obj.datatype
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,6 +194,7 @@ class CompareResult:
 
     items: list[CompareItem]
     added_entities: dict[str, dict[str, list[str]]] = field(default_factory=dict)
+    multi_valued_slots: set[StatementSlot] = field(default_factory=set)
 
 
 @dataclass(slots=True)
@@ -555,7 +562,17 @@ def compare_graphs(base: Graph, head: Graph, *, max_changes: int | None = None) 
         }
         for iri in sorted(new_entities)
     }
-    return CompareResult(items=items, added_entities=added_entities)
+    changed_slots = {statement.slot(): 0 for statement in added}
+    if changed_slots:
+        for statement in head_statements:
+            slot = statement.slot()
+            if slot in changed_slots:
+                changed_slots[slot] += 1
+    return CompareResult(
+        items=items,
+        added_entities=added_entities,
+        multi_valued_slots={slot for slot, count in changed_slots.items() if count > 1},
+    )
 
 
 # --- origin ---------------------------------------------------------------

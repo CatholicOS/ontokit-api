@@ -3,9 +3,9 @@
 Three ledgers say where AI content came from, checked in this order:
 
 1. ``ai_proposed_statements``: statements an AI run proposed (draft intake and
-   later writers). An exact statement match reads ``ai``. An added value on a
-   slot (subject, predicate, language) the AI proposed on the head branch, but
-   with different text, reads ``ai_edited``.
+   later writers). An exact statement match on the named head branch reads
+   ``ai``. An unambiguous replacement of a single AI proposal in the same
+   statement slot reads ``ai_edited``.
 2. ``translation_records``: machine translations. An added literal equal to a
    non-rejected record's proposed value reads ``ai``.
 3. ``llm_generated_entities``: generated classes. The entity's creation and
@@ -16,6 +16,7 @@ Everything else stays ``human``.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -31,20 +32,16 @@ from ontokit.models.ai_proposed_statement import AIProposedStatement
 from ontokit.models.translation import TranslationRecord
 from ontokit.services.ai_origin_service import AIOriginService
 from ontokit.services.compare_service import (
-    AXIOM_IRI_PREFIX,
     CompareItem,
     CompareResult,
+    StatementSlot,
     apply_origins,
     statement_hash,
 )
 
-_Slot = tuple[str, str, str | None]
-
 
 def _item_statement(item: CompareItem) -> tuple[str, str] | None:
-    """Return the item's (action, statement hash), or None for anonymous axioms."""
-    if item.entity.iri.startswith(AXIOM_IRI_PREFIX):
-        return None
+    """Return the item's (action, statement hash)."""
     action, value = ("add", item.after) if item.after is not None else ("remove", item.before)
     if value is None:
         return None
@@ -71,17 +68,16 @@ class StatementOriginService:
         items = result.items
         if not items:
             return items
-        subjects = sorted(
-            {i.entity.iri for i in items if not i.entity.iri.startswith(AXIOM_IRI_PREFIX)}
-        )
+        subjects = sorted({i.entity.iri for i in items})
 
         exact: dict[tuple[str, str], AIProposedStatement] = {}
-        slots: dict[_Slot, AIProposedStatement] = {}
-        if subjects:
+        slots: dict[StatementSlot, dict[str, AIProposedStatement]] = defaultdict(dict)
+        if subjects and head_branch is not None:
             rows = await self._db.scalars(
                 select(AIProposedStatement)
                 .where(
                     AIProposedStatement.project_id == project_id,
+                    AIProposedStatement.branch == head_branch,
                     self._in(AIProposedStatement.subject, subjects, "statement_subjects"),
                 )
                 .order_by(AIProposedStatement.created_at, AIProposedStatement.id)
@@ -89,8 +85,9 @@ class StatementOriginService:
             # Ascending order: the newest proposal for a key wins.
             for row in rows:
                 exact[(row.action, row.statement_hash)] = row
-                if row.action == "add" and head_branch is not None and row.branch == head_branch:
-                    slots[(row.subject, row.predicate, row.language)] = row
+                if row.action == "add":
+                    slot = row.subject, row.predicate, row.object_kind, row.language, row.datatype
+                    slots[slot][row.statement_hash] = row
 
         translated: set[tuple[str, str, str, str]] = set()
         literal_subjects = sorted(
@@ -133,8 +130,10 @@ class StatementOriginService:
                 continue
             after = item.after
             if key is not None and key[0] == "add" and after is not None:
-                slot_row = slots.get((item.entity.iri, item.property, item.language))
-                if slot_row is not None:
+                slot = item.entity.iri, item.property, after.kind, after.language, after.datatype
+                candidates = slots.get(slot)
+                if candidates and len(candidates) == 1 and slot not in result.multi_valued_slots:
+                    (slot_row,) = candidates.values()
                     tagged.append(
                         replace(item, origin="ai_edited", batch_id=str(slot_row.batch_id))
                     )
@@ -161,13 +160,10 @@ class StatementOriginService:
         """Write one ledger row per statement the items add or remove.
 
         A ``*_changed`` item records both the removed and the added value.
-        Anonymous axioms are skipped: their identity is a hash of their content,
-        which the compare items already carry.
+        Anonymous axioms use the synthetic subject from their compare item.
         """
         rows: list[AIProposedStatement] = []
         for item in items:
-            if item.entity.iri.startswith(AXIOM_IRI_PREFIX):
-                continue
             for action, value in (("remove", item.before), ("add", item.after)):
                 if value is None:
                     continue
