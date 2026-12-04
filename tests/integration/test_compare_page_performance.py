@@ -249,9 +249,17 @@ async def _check_review_route_budgets(
 ) -> None:
     params = {"base": "main", "head": "draft", "subtree": ROOT}
     compare_cache.clear()
-    for endpoint, extra, hydration_limit in (
-        ("tree", {}, 0),
-        ("next", {"decision": "accepted"}, 1),
+    expected_counts = {
+        "matching": scale,
+        "undecided": scale // 2,
+        "accepted": scale // 8,
+        "rejected": scale // 2 - scale // 8,
+        "ai": scale,
+    }
+    for name, endpoint, extra, hydration_limit in (
+        ("tree roots", "tree", {}, 0),
+        ("tree children", "tree", {"parent": ROOT}, 0),
+        ("next", "next", {"decision": "accepted"}, 1),
     ):
         review_times = []
         for _ in range(6):
@@ -264,15 +272,24 @@ async def _check_review_route_budgets(
             assert len(queries) <= 10
             assert len(hydrated) <= hydration_limit
             body = response.json()
-            if endpoint == "tree":
+            if name == "tree roots":
                 (root,) = body["nodes"]
                 assert root["iri"] == ROOT
-                assert root["counts"]["matching"] == scale
-                assert root["counts"]["undecided"] == scale // 2
+                assert root["counts"] == {
+                    **expected_counts,
+                    **{f"self_{field}": 0 for field in expected_counts},
+                }
+            elif name == "tree children":
+                counts = [node["counts"] for node in body["nodes"]]
+                assert len(counts) == scale
+                assert all(row["matching"] == row["self_matching"] == 1 for row in counts)
+                for field, total in expected_counts.items():
+                    assert all(row[field] == row[f"self_{field}"] for row in counts)
+                    assert sum(row[field] for row in counts) == total
             else:
                 assert body["change"]["decision"]["state"] == "current"
                 assert body["path"] == [ROOT, body["change"]["entity"]["iri"]]
         warm_median = median(review_times[1:])
-        print(f"{endpoint} first={review_times[0]:.3f}s warm_median={warm_median:.3f}s", flush=True)
+        print(f"{name} first={review_times[0]:.3f}s warm_median={warm_median:.3f}s", flush=True)
         assert review_times[0] < 3.0
         assert warm_median < 0.15

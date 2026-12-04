@@ -20,7 +20,7 @@ All endpoints take `base` and `head`. Each is a 1–255 character ref without a 
 
 Query values for `language` and `entity_type` are at most 64 characters without NUL. JSON arrays for those two keys accept strings without that per-value constraint. An IRI filter must have a scheme followed by a colon and contain neither whitespace nor a NUL.
 
-Surviving entities use head parents and removed entities use base parents. The structural changes in a move belong to ghosts at the removed parent links. The rest of the changes on a moved entity use its head placement. Subtree queries include move changes when an old parent is in scope. Filtered Tree and Next paths through a shared descendant go through the requested subtree.
+Surviving entities use head parents and removed entities use base parents. Subtree filters match a move's structural items when the moved entity or an old parent is in scope. Other changes on a moved entity match through the head placement. Filtered Tree and Next paths through a shared descendant go through the requested subtree.
 
 Marks are scoped to the project, the supplied ref names, and the change ID. A mark is `current` when the change is present and its dependency fingerprint matches. The fingerprint records the sorted change IDs on each depended-on declaration. A null legacy fingerprint is empty. A missing change or changed fingerprint makes a mark `stale`. An explicit replacement link makes it `superseded`. A live replacement item carries `supersedes` when the old mark was accepted or rejected.
 
@@ -102,8 +102,14 @@ type TreeResponse = {
     counts: {
       matching: number
       undecided: number
+      accepted: number
+      rejected: number
+      ai: number
       self_matching: number
       self_undecided: number
+      self_accepted: number
+      self_rejected: number
+      self_ai: number
     }
   }[]
   unplaced?: { matching: number; undecided: number }
@@ -112,7 +118,11 @@ type TreeResponse = {
 
 The 200 response returns one level sorted by case-insensitive label, with IRI as the tie-breaker. Omit `parent` for roots and `parent: null` in the response. `unplaced` appears only at roots and counts matching anonymous axioms and other items with no class or property placement. Individuals can be filtered in the List response.
 
-A row appears if its subtree has matching items. Counts include each change once per subtree, even when multiple paths reach it. The `self_*` counts cover that row alone. A move ghost has no children and counts the move's structural items. `moved_from` contains old parent IRIs on a moved entity, and `moved_to` contains new parent IRIs on its ghost. Both fields are arrays and default to empty on other rows. A known parent with no matching children returns an empty `nodes` array. A parent absent from the chosen hierarchy returns 404.
+A row appears if its subtree has matching items or a matching move ghost. Subtree counts include each change once even when multiple paths reach it. The `self_*` counts cover that row alone. `accepted` and `rejected` count current decisions. `undecided` includes unmarked items and current pending decisions. Stale and superseded marks can contribute to `matching` without contributing to a decision count. `ai` counts matching units with origin `ai` or `ai_edited`, independently of decision state.
+
+When any structural item in a move matches, the effective row has status `moved` at its in-scope head placements, and a terminal `moved_from` ghost appears at each in-scope old parent. The ghost has zero counts. The tree counts the whole move as one decision unit on the effective row and once per ancestor subtree, including when the ancestor reaches several head placements. A move counts as accepted or rejected when all members have that current decision, and as undecided when any member is unmarked or current pending. A move contributes one to `ai` when any matching member has AI origin. `moved_from` contains old parent IRIs on the effective row, and `moved_to` contains new parent IRIs on the ghost. Both fields default to empty arrays on other rows.
+
+A known parent with no matching children returns an empty `nodes` array. A parent absent from the chosen hierarchy returns 404.
 
 ## GET /compare/locate
 
@@ -122,7 +132,7 @@ Query `base`, `head`, one required `entity` IRI, and `kind=class|property` (defa
 
 Query `base`, `head`, filters, `kind=class|property` (default `class`), optional `after` (1–32 lowercase hex characters), and optional `direction=next|prev` (default `next`).
 
-200 body `{change: CompareItem | null, path: string[]}`. Navigation is depth-first preorder by case-insensitive label and IRI, with the normal compare order within a row. If several paths reach the same change, Next visits it once. When the decision filter is unset, Next uses `undecided`. Use `needs_renewal` to step through live stale decisions and replacements. With no anchor, Next starts at the first match and Previous starts at the last match. An anchor can still be used after its decision changes. An unknown or out-of-scope anchor, or reaching the end in either direction, returns `{"change":null,"path":[]}`.
+200 body `{change: CompareItem | null, path: string[]}`. Navigation is depth-first preorder by case-insensitive label and IRI, with the normal compare order within a row. If several paths reach the same change, Next visits it once. Next visits the individual structural items of a move at a ghost path when an old parent is in scope and at the effective path otherwise. When the decision filter is unset, Next uses `undecided`. Use `needs_renewal` to step through live stale decisions and replacements. With no anchor, Next starts at the first match and Previous starts at the last match. An anchor can still be used after its decision changes. An unknown or out-of-scope anchor, or reaching the end in either direction, returns `{"change":null,"path":[]}`.
 
 ## GET /compare/decisions
 
