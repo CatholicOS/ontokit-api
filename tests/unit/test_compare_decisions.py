@@ -326,12 +326,13 @@ async def _no_lock(*_args: object) -> AsyncIterator[None]:
 
 @pytest.fixture
 def pull_requests() -> Iterator[AsyncMock]:
-    create = AsyncMock(return_value=MagicMock(pr_number=12, id=UUID(int=7)))
+    create = AsyncMock(return_value=(MagicMock(pr_number=12, id=UUID(int=7)), MagicMock()))
     with (
         patch("ontokit.api.routes.compare.get_pull_request_service") as factory,
-        patch("ontokit.api.routes.compare.branch_write_lock", _no_lock),
+        patch("ontokit.api.routes.compare.pull_request_write_locks", _no_lock),
     ):
-        factory.return_value.create_pull_request = create
+        factory.return_value._claim_pull_request_already_locked = create
+        factory.return_value._finalize_created_pull_request = AsyncMock()
         yield create
 
 
@@ -518,3 +519,109 @@ def test_decision_filter_cursor_rejects_changed_membership(
         },
     )
     assert response.status_code == 409
+
+
+@pytest.mark.usefixtures("project", "store")
+def test_apply_keeps_branch_after_pr_claim_if_finalization_fails(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+) -> None:
+    from ontokit.services.pull_request_service import PullRequestService
+
+    client, db = authed_client
+    listing = _listing(client)
+    _decide(
+        client,
+        listing,
+        [{"change_id": _item(listing, "es")["change_id"], "decision": "accepted"}],
+    )
+    claimed = MagicMock(pr_number=12, id=UUID(int=7))
+    project_row = MagicMock()
+    service = PullRequestService(db)
+    service._get_project = AsyncMock(return_value=project_row)
+    service._require_pull_request_author = MagicMock()
+
+    async def claim(*args, **kwargs):  # type: ignore[no-untyped-def]
+        request = args[1]
+        assert request.source_branch in {branch.name for branch in git.list_branches(PROJECT_ID)}
+        await db.commit()
+        return claimed, project_row
+
+    claim_mock = AsyncMock(side_effect=claim)
+    service._claim_pull_request_already_locked = claim_mock
+    service._finalize_created_pull_request = AsyncMock(
+        side_effect=RuntimeError("notification error")
+    )
+    with (
+        patch("ontokit.api.routes.compare.get_pull_request_service", return_value=service),
+        patch("ontokit.api.routes.compare.pull_request_write_locks", _no_lock),
+        patch("ontokit.services.pull_request_service.pull_request_write_locks", _no_lock),
+    ):
+        response = TestClient(app, raise_server_exceptions=False).post(APPLY, json=_target(listing))
+
+    claim_mock.assert_awaited_once()
+    service._finalize_created_pull_request.assert_awaited_once()
+    assert response.status_code == 201
+    source = claim_mock.await_args.args[1].source_branch
+    assert source in {branch.name for branch in git.list_branches(PROJECT_ID)}
+    assert response.json()["pull_request_id"] == str(claimed.id)
+
+
+@pytest.mark.usefixtures("project", "store")
+def test_apply_refuses_base_that_moves_during_branch_build(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+    pull_requests: AsyncMock,
+) -> None:
+    from ontokit.api.routes.compare import _build_review
+
+    client, _ = authed_client
+    listing = _listing(client)
+    _decide(
+        client,
+        listing,
+        [{"change_id": _item(listing, "es")["change_id"], "decision": "accepted"}],
+    )
+
+    def build(*args):  # type: ignore[no-untyped-def]
+        content = _build_review(*args)
+        git.commit_changes(
+            project_id=PROJECT_ID,
+            ontology_content=ORIGINAL + b':Party rdfs:comment "Concurrent change" .',
+            filename="ontology.ttl",
+            message="Move base",
+            branch_name="main",
+        )
+        return content
+
+    with patch("ontokit.api.routes.compare._build_review", side_effect=build):
+        response = client.post(APPLY, json=_target(listing))
+
+    assert response.status_code == 409
+    pull_requests.assert_not_awaited()
+    assert [b.name for b in git.list_branches(PROJECT_ID)] == ["draft", "main"]
+
+
+@pytest.mark.usefixtures("project", "store")
+def test_failed_review_creation_keeps_preexisting_branch(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+    pull_requests: AsyncMock,
+) -> None:
+    existing = "review/draft-12345678"
+    git.create_branch(PROJECT_ID, existing, "main")
+    client, _ = authed_client
+    listing = _listing(client)
+    _decide(
+        client,
+        listing,
+        [{"change_id": _item(listing, "es")["change_id"], "decision": "accepted"}],
+    )
+    with patch(
+        "ontokit.api.routes.compare.uuid4",
+        return_value=UUID("12345678-1234-5678-1234-567812345678"),
+    ):
+        response = client.post(APPLY, json=_target(listing))
+    assert response.status_code == 503
+    assert existing in {b.name for b in git.list_branches(PROJECT_ID)}
+    pull_requests.assert_not_awaited()

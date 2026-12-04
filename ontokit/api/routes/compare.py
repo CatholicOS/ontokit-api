@@ -34,7 +34,7 @@ from ontokit.schemas.compare import (
     StoredDecision,
 )
 from ontokit.schemas.pull_request import PRCreate
-from ontokit.services.branch_lock import branch_write_lock
+from ontokit.services.branch_lock import pull_request_write_locks
 from ontokit.services.commit_identity import resolve_commit_author
 from ontokit.services.compare_decision_service import (
     CompareDecisionService,
@@ -472,9 +472,33 @@ async def apply_accepted_changes(
     branch = f"review/{_slug(request.head)}-{uuid4().hex[:8]}"
     count = len(accepted)
     author_name, author_email = await resolve_commit_author(db, user)
-    async with branch_write_lock(db, project_id, branch):
+    pr_create = PRCreate(
+        title=request.title or f"Accepted changes from {request.head}",
+        description=request.description
+        or (
+            f"Applies {count} accepted changes from `{request.head}` "
+            f"(reviewed at {comparison.head_sha[:12]}) to `{request.base}`."
+        ),
+        source_branch=branch,
+        target_branch=request.base,
+    )
+    service = get_pull_request_service(db)
+    async with pull_request_write_locks(db, project_id, {request.base, request.head, branch}):
+        try:
+            base_sha, head_sha, _ = await asyncio.to_thread(
+                _resolve, git, project_id, request.base, request.head
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, "A reviewed ref no longer exists"
+            ) from exc
+        if (base_sha, head_sha) != (comparison.base_sha, comparison.head_sha):
+            raise HTTPException(status.HTTP_409_CONFLICT, "The compared refs moved during apply")
+
+        created = False
         try:
             await asyncio.to_thread(git.create_branch, project_id, branch, comparison.base_sha)
+            created = True
             commit = await asyncio.to_thread(
                 lambda: git.commit_changes(
                     project_id=project_id,
@@ -484,45 +508,42 @@ async def apply_accepted_changes(
                     author_name=author_name,
                     author_email=author_email,
                     branch_name=branch,
+                    expected_head=comparison.base_sha,
                 )
             )
-            # Release the branch's advisory lock before the pull request locks both branches.
-            await db.commit()
         except Exception as exc:
             await db.rollback()
-            await _drop_branch(git, project_id, branch)
+            if created:
+                await _drop_branch(git, project_id, branch)
             logger.exception("Applying accepted changes failed for project %s", project_id)
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE, "The review branch could not be created"
             ) from exc
 
-    description = request.description or (
-        f"Applies {count} accepted changes from `{request.head}` "
-        f"(reviewed at {comparison.head_sha[:12]}) to `{request.base}`."
-    )
+        try:
+            pull_request, project = await service._claim_pull_request_already_locked(
+                project_id, pr_create, user
+            )
+        except Exception:
+            await db.rollback()
+            await _drop_branch(git, project_id, branch)
+            raise
+        result = ApplyResponse(
+            branch=branch,
+            commit_sha=commit.hash,
+            applied=count,
+            pull_request_number=pull_request.pr_number,
+            pull_request_id=str(pull_request.id),
+        )
+
     try:
-        pull_request = await get_pull_request_service(db).create_pull_request(
-            project_id,
-            PRCreate(
-                title=request.title or f"Accepted changes from {request.head}",
-                description=description,
-                source_branch=branch,
-                target_branch=request.base,
-            ),
-            user,
+        await service._finalize_created_pull_request(
+            project_id, pr_create, user, project, pull_request
         )
     except Exception:
+        logger.exception("Review PR %s was created but finalization failed", result.pull_request_id)
         await db.rollback()
-        await _drop_branch(git, project_id, branch)
-        raise
-
-    return ApplyResponse(
-        branch=branch,
-        commit_sha=commit.hash,
-        applied=count,
-        pull_request_number=pull_request.pr_number,
-        pull_request_id=str(pull_request.id),
-    )
+    return result
 
 
 async def _drop_branch(git: GitRepositoryService, project_id: UUID, branch: str) -> None:
