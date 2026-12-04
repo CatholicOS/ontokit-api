@@ -1126,3 +1126,158 @@ class TestGetBareGitService:
 
         svc = get_bare_git_service()
         assert isinstance(svc, BareGitRepositoryService)
+
+
+def _restriction_ontology(classes: int) -> str:
+    lines = [
+        "@prefix : <http://example.org/o#> .",
+        "@prefix owl: <http://www.w3.org/2002/07/owl#> .",
+        "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .",
+        "<http://example.org/o> a owl:Ontology .",
+    ]
+    for i in range(classes):
+        lines.append(
+            f':C{i} a owl:Class ; rdfs:label "C{i}"@en ; '
+            f"rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; "
+            f"owl:someValuesFrom :C{(i * 7) % classes} ] , "
+            f"[ a owl:Restriction ; owl:onProperty :q ; owl:someValuesFrom :C{i // 2} ] , "
+            f"[ a owl:Restriction ; owl:onProperty :q ; owl:someValuesFrom :C{i // 2} ] ."
+        )
+    return "\n".join(lines) + "\n"
+
+
+class TestDeterministicBlankNodes:
+    def test_tree_shaped_blank_nodes_serialize_identically_across_parses(self) -> None:
+        import random
+
+        from rdflib import Graph
+
+        from ontokit.git.bare_repository import serialize_deterministic
+
+        text = _restriction_ontology(40)
+        first = Graph().parse(data=text, format="turtle")
+        triples = list(Graph().parse(data=text, format="turtle"))
+        random.Random(7).shuffle(triples)
+        shuffled = Graph()
+        for prefix, namespace in first.namespaces():
+            shuffled.bind(prefix, namespace)
+        for triple in triples:
+            shuffled.add(triple)
+        output = serialize_deterministic(first)
+        assert output == serialize_deterministic(shuffled)
+        assert "_:" not in output
+        reparsed = Graph().parse(data=output, format="turtle")
+        assert len(reparsed) == len(first)
+
+    def test_tree_shaped_blank_nodes_avoid_canonical_labeling(self) -> None:
+        import time
+        from unittest.mock import patch
+
+        from rdflib import Graph
+
+        from ontokit.git.bare_repository import serialize_deterministic
+
+        graph = Graph().parse(data=_restriction_ontology(2_000), format="turtle")
+        with patch("ontokit.git.bare_repository.to_canonical_graph") as canonical:
+            started = time.perf_counter()
+            serialize_deterministic(graph)
+        canonical.assert_not_called()
+        assert time.perf_counter() - started < 10
+
+    def test_shared_or_cyclic_blank_nodes_still_use_canonical_labels(self) -> None:
+        from rdflib import Graph
+
+        from ontokit.git.bare_repository import _blank_labels_visible
+
+        prefix = "@prefix : <http://e/#> .\n"
+        assert _blank_labels_visible(
+            Graph().parse(data=prefix + ":a :p _:s . :b :p _:s .", format="turtle")
+        )
+        assert _blank_labels_visible(
+            Graph().parse(data=prefix + "_:a :p _:b . _:b :p _:a .", format="turtle")
+        )
+        assert not _blank_labels_visible(
+            Graph().parse(data=prefix + ":a :p [ :q [ :r 1 ] ] . [] :s 2 .", format="turtle")
+        )
+
+
+def _random_blank_graph(seed: int):  # noqa: ANN202
+    """Build a small graph whose blank nodes form trees, DAGs, cycles, lists, or reifications."""
+    import random
+
+    from rdflib import RDF, BNode, Graph, Literal, Namespace, URIRef
+    from rdflib.collection import Collection
+
+    rng = random.Random(seed)
+    ns = Namespace("http://e/#")
+    graph = Graph()
+    graph.bind("e", ns)
+    names = [ns[f"n{i}"] for i in range(rng.randint(1, 6))]
+    blanks = [BNode() for _ in range(rng.randint(0, 7))]
+    preds = [ns.p, ns.q, ns.r, URIRef("http://unbound.example/#x")]
+    shape = rng.choice(["tree", "dag", "mixed", "cycle", "list", "reified"])
+    if shape in ("tree", "dag", "mixed"):
+        for i, node in enumerate(blanks):
+            if i == 0 or rng.random() < 0.3:
+                graph.add((rng.choice(names), rng.choice(preds), node))
+            else:
+                graph.add((rng.choice(blanks[:i]), rng.choice(preds), node))
+            if shape != "tree" and rng.random() < 0.4:
+                graph.add((rng.choice([*names, *blanks[:i]]), rng.choice(preds), node))
+            for _ in range(rng.randint(0, 2)):
+                graph.add((node, rng.choice(preds), Literal(rng.choice("abc"))))
+    elif shape == "cycle":
+        for i, node in enumerate(blanks):
+            graph.add((node, rng.choice(preds), blanks[(i + 1) % len(blanks)]))
+            graph.add((node, ns.p, Literal(rng.choice("abc"))))
+        if blanks:
+            graph.add((names[0], ns.p, blanks[0]))
+    elif shape == "list":
+        for _ in range(rng.randint(1, 3)):
+            head = BNode()
+            items = [rng.choice([*names, Literal("x")]) for _ in range(rng.randint(0, 4))]
+            Collection(graph, head, items)
+            graph.add((rng.choice(names), ns.l, head))
+    else:
+        for _ in range(rng.randint(1, 3)):
+            stmt = BNode()
+            graph.add((stmt, RDF.type, RDF.Statement))
+            graph.add((stmt, RDF.subject, rng.choice(names)))
+            graph.add((stmt, RDF.predicate, ns.p))
+            graph.add((stmt, RDF.object, Literal(rng.choice("abc"))))
+    for _ in range(rng.randint(0, 3)):  # unreferenced, possibly interchangeable subjects
+        graph.add((BNode(), ns.p, Literal(rng.choice("ab"))))
+    for name in names:
+        graph.add((name, ns.p, Literal("v")))
+    return graph
+
+
+class TestSerializerBlankNodeProperties:
+    def test_output_is_isomorphic_and_stable_for_every_blank_node_shape(self) -> None:
+        import random
+
+        from rdflib import BNode, Graph
+        from rdflib.compare import isomorphic
+
+        from ontokit.git.bare_repository import serialize_deterministic
+
+        for seed in range(150):
+            graph = _random_blank_graph(seed)
+            output = serialize_deterministic(graph)
+            assert isomorphic(Graph().parse(data=output, format="turtle"), graph), seed
+            for round_ in range(2):
+                triples = list(graph)
+                random.Random(round_ + seed).shuffle(triples)
+                mapping: dict[BNode, BNode] = {}
+                twin = Graph()
+                for prefix, namespace in graph.namespaces():
+                    twin.bind(prefix, namespace)
+                for s, p, o in triples:
+                    twin.add(
+                        (
+                            mapping.setdefault(s, BNode()) if isinstance(s, BNode) else s,
+                            p,
+                            mapping.setdefault(o, BNode()) if isinstance(o, BNode) else o,
+                        )
+                    )
+                assert serialize_deterministic(twin) == output, seed
