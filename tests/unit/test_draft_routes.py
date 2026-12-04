@@ -264,3 +264,20 @@ def test_draft_refuses_a_context_capable_format(
     assert response.status_code == 422
     assert [branch.name for branch in git.list_branches(PROJECT_ID)] == ["main"]
     record.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("project", "rate")
+def test_failed_draft_creation_keeps_preexisting_branch(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+    record: AsyncMock,
+) -> None:
+    batch = UUID("12345678-1234-5678-1234-567812345678")
+    branch_name = "draft/ai-12345678"
+    git.create_branch(PROJECT_ID, branch_name, "main")
+    client, _ = authed_client
+    with patch("ontokit.api.routes.drafts.uuid4", return_value=batch):
+        response = _post(client, ENRICHED_XML, "enriched.owl")
+    assert response.status_code == 503
+    assert branch_name in {b.name for b in git.list_branches(PROJECT_ID)}
+    record.assert_not_awaited()

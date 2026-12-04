@@ -179,8 +179,10 @@ async def create_draft(
     branch = f"draft/{_slug(name)}-{batch_id.hex[:8]}"
     author_name, author_email = await resolve_commit_author(db, user)
     async with branch_write_lock(db, project_id, branch):
+        created = False
         try:
             await asyncio.to_thread(git.create_branch, project_id, branch, base_sha)
+            created = True
             commit = await asyncio.to_thread(
                 lambda: git.commit_changes(
                     project_id=project_id,
@@ -190,6 +192,7 @@ async def create_draft(
                     author_name=author_name,
                     author_email=author_email,
                     branch_name=branch,
+                    expected_head=base_sha,
                 )
             )
             recorded = await StatementOriginService(db).record(
@@ -204,15 +207,16 @@ async def create_draft(
             await db.commit()
         except Exception as exc:
             await db.rollback()
-            try:
-                await asyncio.to_thread(git.delete_branch, project_id, branch, True)
-            except Exception:
-                logger.critical(
-                    "Could not remove draft branch %s of project %s after a failed intake",
-                    branch,
-                    project_id,
-                    exc_info=True,
-                )
+            if created:
+                try:
+                    await asyncio.to_thread(git.delete_branch, project_id, branch, True)
+                except Exception:
+                    logger.critical(
+                        "Could not remove draft branch %s of project %s after a failed intake",
+                        branch,
+                        project_id,
+                        exc_info=True,
+                    )
             logger.exception("Draft intake failed for project %s", project_id)
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE, "The draft could not be saved; try again"
