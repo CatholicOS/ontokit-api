@@ -55,3 +55,19 @@ def test_accepting_and_undoing_either_half_of_a_move_pairs_the_marks() -> None:
         )
         assert plan.closure == [removed]
         assert {entry.decision for entry in plan.inputs.values()} == {decision}
+
+
+def test_rejecting_declaration_does_not_preview_an_override_of_superseded_history() -> None:
+    result = compare_graphs(graph(""), graph(':A a owl:Class ; rdfs:label "A"@es .'))
+    declaration, label = result.items
+    label = replace(
+        label,
+        decision=DecisionMark("accepted", state="superseded", superseded_by="a" * 32),
+    )
+    plan = plan_decisions(
+        [declaration, label], result.hierarchy, [DecisionInput(declaration.change_id, "rejected")]
+    )
+    assert set(plan.inputs) == {declaration.change_id}
+    assert plan.closure == []
+    assert plan.overrides_acceptances == []
+    assert plan.will_overwrite == 0

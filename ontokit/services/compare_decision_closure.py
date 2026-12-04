@@ -112,9 +112,9 @@ def plan_decisions(
         elif decision == "rejected" and item.change_type == "entity_added":
             for dependent in dependents.get(change_id, ()):
                 affected = by_id[dependent]
-                if current_decision(affected) == "accepted":
-                    overrides[dependent] = affected
                 require(dependent, decision)
+                if dependent in inputs and current_decision(affected) == "accepted":
+                    overrides[dependent] = affected
 
     shared_entities: set[str] = set()
     for entry in selected:
