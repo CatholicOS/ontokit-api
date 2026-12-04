@@ -65,6 +65,7 @@ def project_service() -> Iterator[MagicMock]:
     project = MagicMock()
     project.source_file_path = f"projects/{PROJECT_ID}/ontology.ttl"
     project.git_ontology_path = "ontology.ttl"
+    project.user_role = "editor"
     service = MagicMock()
     service.get = AsyncMock(return_value=project)
     with patch("ontokit.api.routes.compare.get_project_service", return_value=service):
@@ -279,3 +280,220 @@ def test_comparing_head_does_not_repair_repository_refs(git: BareGitRepositorySe
     assert not is_base_branch and is_head_branch
     assert base == repo.get_branch_commit_hash("main")
     assert repo.repo.references["HEAD"].target == "refs/heads/missing"
+
+
+@pytest.mark.usefixtures("project_service", "git", "origins")
+def test_entity_and_subtree_filters_bind_cursors(
+    authed_client: tuple[TestClient, AsyncMock],
+) -> None:
+    client, _ = authed_client
+    ns = "http://example.org/onto#"
+    params = {"base": "main", "head": "draft"}
+    scoped = client.get(URL, params={**params, "subtree": ns + "Contract", "limit": 1})
+    assert scoped.status_code == 200
+    assert scoped.json()["total"] == 4
+    cursor = scoped.json()["next_cursor"]
+    assert (
+        client.get(URL, params={**params, "subtree": ns + "Party", "cursor": cursor}).status_code
+        == 409
+    )
+    assert client.get(URL, params={**params, "subtree": ns + "Unknown"}).json()["total"] == 0
+    entities = [ns + name for name in ("Contract", "Lease", "Unknown")]
+    scoped = client.get(URL, params={**params, "entity": entities})
+    assert scoped.status_code == 200
+    assert {item["entity"]["iri"] for item in scoped.json()["items"]} == set(entities[:2])
+    assert client.get(URL, params={**params, "entity": [ns + "A"] * 51}).status_code == 422
+
+
+@pytest.mark.usefixtures("project_service", "git", "origins")
+def test_subtree_filter_survives_warm_page_snapshot(
+    authed_client: tuple[TestClient, AsyncMock],
+) -> None:
+    client, db = authed_client
+    db.get_bind.return_value.dialect.name = "postgresql"
+    params = {"base": "main", "head": "draft", "subtree": "http://example.org/onto#Contract"}
+    with (
+        patch("ontokit.api.routes.compare.CompareDecisionService.ledger_revision", return_value=1),
+        patch(
+            "ontokit.api.routes.compare.CompareDecisionService.apply_states",
+            side_effect=lambda items, *_: items,
+        ),
+    ):
+        first = client.get(URL, params=params)
+        assert first.status_code == 200, first.text
+        assert first.json()["total"] == 4
+        with patch("ontokit.api.routes.compare._compute", side_effect=AssertionError("cache miss")):
+            second = client.get(URL, params=params)
+        assert second.status_code == 200, second.text
+        assert second.json() == first.json()
+
+
+@pytest.mark.usefixtures("project_service", "git", "origins")
+def test_draft_intake_cache_serves_subtree_without_recomputing(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+    project_service: MagicMock,
+) -> None:
+    from ontokit.api.routes.drafts import get_git as get_draft_git
+
+    # Free the draft/ prefix used by intake in this disposable repository.
+    git.delete_branch(PROJECT_ID, "draft", True)
+    app.dependency_overrides[get_draft_git] = lambda: git
+    client, _ = authed_client
+    with (
+        patch("ontokit.api.routes.drafts.get_project_service", return_value=project_service),
+        patch("ontokit.api.routes.drafts._check_rate"),
+        patch("ontokit.api.routes.drafts.enqueue_change_history"),
+        patch("ontokit.api.routes.drafts.StatementOriginService.record", return_value=6),
+    ):
+        intake = client.post(
+            URL.removesuffix("/compare") + "/drafts",
+            files={"file": ("draft.ttl", DRAFT, "text/turtle")},
+            data={"base": "main"},
+        )
+    assert intake.status_code == 201, intake.text
+    with patch(
+        "ontokit.api.routes.compare.compare_graphs", side_effect=AssertionError("cache miss")
+    ):
+        response = client.get(
+            URL,
+            params={
+                "base": "main",
+                "head": intake.json()["branch"],
+                "subtree": "http://example.org/onto#Contract",
+            },
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["total"] == 4
+
+
+@pytest.mark.usefixtures("project_service", "origins")
+def test_review_tree_locate_and_next_routes(
+    authed_client: tuple[TestClient, AsyncMock],
+    git: BareGitRepositoryService,
+) -> None:
+    git.commit_changes(
+        project_id=PROJECT_ID,
+        ontology_content=DRAFT + b":Lease rdfs:subClassOf :Party .",
+        filename="ontology.ttl",
+        message="Lease has two parents",
+        branch_name="draft",
+    )
+    client, _ = authed_client
+    params = {"base": "main", "head": "draft"}
+    ns = "http://example.org/onto#"
+    roots = client.get(f"{URL}/tree", params={**params, "entity": ns + "Lease"})
+    assert roots.status_code == 200, roots.text
+    assert roots.json()["parent"] is None
+    assert [node["counts"]["matching"] for node in roots.json()["nodes"]] == [4, 4]
+    assert roots.json()["unplaced"] == {"matching": 0, "undecided": 0}
+    level = client.get(f"{URL}/tree", params={**params, "parent": ns + "Contract"})
+    assert level.status_code == 200, level.text
+    assert level.json()["nodes"][0]["status"] == "added"
+    assert "unplaced" not in level.json()
+    located = client.get(f"{URL}/locate", params={**params, "entity": ns + "Lease"})
+    assert located.status_code == 200, located.text
+    assert located.json()["paths"] == [
+        [ns + "Contract", ns + "Lease"],
+        [ns + "Party", ns + "Lease"],
+    ]
+    assert (
+        client.get(f"{URL}/locate", params={**params, "entity": ns + "Unknown"}).status_code == 404
+    )
+    assert client.get(f"{URL}/tree", params={**params, "parent": ns + "Unknown"}).status_code == 404
+    first = client.get(
+        f"{URL}/next", params={**params, "subtree": ns + "Contract", "language": "ES"}
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["path"] == [ns + "Contract"]
+    assert first.json()["change"]["after"]["value"] == "Contrato"
+    last = client.get(
+        f"{URL}/next",
+        params={
+            **params,
+            "subtree": ns + "Contract",
+            "language": "ES",
+            "after": first.json()["change"]["change_id"],
+        },
+    )
+    assert last.json() == {"change": None, "path": []}
+
+
+@pytest.mark.usefixtures("project_service", "git", "origins")
+def test_review_tree_counts_follow_the_compare_ledger_revision(
+    authed_client: tuple[TestClient, AsyncMock],
+) -> None:
+    from dataclasses import replace
+
+    from ontokit.services.compare_service import CompareItem, DecisionMark
+
+    client, db = authed_client
+    db.get_bind.return_value.dialect.name = "postgresql"
+    revision = 1
+
+    def apply_states(items: list[CompareItem], *_refs: object) -> list[CompareItem]:
+        if revision == 1:
+            return items
+        return [
+            replace(
+                item,
+                decision=DecisionMark(
+                    "accepted" if item.change_type == "entity_added" else "rejected"
+                ),
+                origin="ai_edited" if item.change_type == "label_added" else item.origin,
+            )
+            for item in items
+        ]
+
+    params = {"base": "main", "head": "draft", "entity": "http://example.org/onto#Lease"}
+    with (
+        patch(
+            "ontokit.api.routes.compare.CompareDecisionService.ledger_revision",
+            side_effect=lambda *_: revision,
+        ),
+        patch(
+            "ontokit.api.routes.compare.CompareDecisionService.apply_states",
+            side_effect=apply_states,
+        ) as overlay,
+    ):
+        first = client.get(f"{URL}/tree", params=params)
+        assert first.status_code == 200, first.text
+        assert first.json()["nodes"][0]["counts"]["undecided"] == 3
+        child_level = client.get(
+            f"{URL}/tree", params={**params, "parent": "http://example.org/onto#Contract"}
+        )
+        assert child_level.json()["nodes"][0]["counts"]["self_undecided"] == 3
+        overlay.assert_awaited_once()
+
+        revision = 2
+        updated = client.get(f"{URL}/tree", params=params)
+        assert updated.status_code == 200, updated.text
+        counts = updated.json()["nodes"][0]["counts"]
+        assert counts == {
+            "matching": 3,
+            "undecided": 0,
+            "accepted": 1,
+            "rejected": 2,
+            "ai": 1,
+            "self_matching": 0,
+            "self_undecided": 0,
+            "self_accepted": 0,
+            "self_rejected": 0,
+            "self_ai": 0,
+        }
+        assert overlay.await_count == 2
+
+
+@pytest.mark.usefixtures("project_service", "origins")
+def test_compare_cursor_is_bound_to_named_refs_even_when_the_shas_match(
+    authed_client: tuple[TestClient, AsyncMock], git: BareGitRepositoryService
+) -> None:
+    client, _ = authed_client
+    git.create_branch(PROJECT_ID, "other-draft", "draft")
+    params = {"base": "main", "head": "draft", "limit": 1}
+    page = client.get(URL, params=params)
+    assert page.status_code == 200, page.text
+    cursor = page.json()["next_cursor"]
+    assert cursor is not None
+    replay = client.get(URL, params={**params, "head": "other-draft", "cursor": cursor})
+    assert replay.status_code == 409, replay.text

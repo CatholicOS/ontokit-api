@@ -1,6 +1,6 @@
 # Entity-level compare API
 
-Status: built on `claude/compare-review-1204` (2026-12-04). This file is the authoritative contract; the web session codes against it.
+For the client request and response contract, see [Compare review API contract](compare-review-tree-contract.md).
 
 ## Request
 
@@ -14,10 +14,14 @@ Status: built on `claude/compare-review-1204` (2026-12-04). This file is the aut
 | `language` | no | Repeatable. Matched case-insensitively against the literal's language tag. Items without a tag never match. At most 50 values. |
 | `origin` | no | Repeatable. `human`, `ai`, or `ai_edited`. |
 | `entity_type` | no | Repeatable. `class`, `object_property`, `datatype_property`, `annotation_property`, `property`, `individual`, or `axiom`. |
+| `entity` | no | Repeatable entity IRI, at most 50. |
+| `subtree` | no | One IRI. Includes distinct descendants in the class or property hierarchy. An unknown IRI matches nothing. |
 | `limit` | no | 1 to 500, default 100. This is the response cap. |
 | `cursor` | no | The `next_cursor` from the previous page. At most 512 characters. |
 
 Access follows project read access, the same check as `GET /revisions/diff`.
+
+Entity and subtree filters can be combined and are bound to the cursor. Subtrees place surviving entities under their head parents and removed entities under their base parents. A move's parent changes match under its old parents and its other changes follow the head hierarchy. The `undecided` filter includes unmarked changes and marks reset to `pending`. The explicit `pending` filter selects current reset marks. The `needs_renewal` filter selects live items with stale marks or replacement history.
 
 ## Response
 
@@ -57,7 +61,7 @@ Access follows project read access, the same check as `GET /revisions/diff`.
 
 1. **`before` and `after` are objects**, not strings: `{kind, value, language, datatype}`. `kind` is `literal`, `iri`, or `blank`. A blank value is a canonical rendering of the anonymous structure, such as a restriction or a list, so the web can show it and the API can match it later.
 2. **`axiom_added` and `axiom_removed`** are new change types. They cover anonymous axioms that no named entity refers to, such as `owl:AllDisjointClasses`. Their entity IRI is `urn:ontokit:axiom:<hash>`, their type is `axiom`, and their `property` is empty.
-3. **`depends_on`** is new. It names the `entity_added` item that every other change on a new entity needs. When the expert rejects the entity, the web should reject its dependents with it. Changes on a removed entity carry no dependency, because applying `entity_removed` must remove the entity's remaining statements (Unit 5).
+3. **`depends_on`** is new. It names the `entity_added` item that every other change on a new entity needs. The API applies dependency closure when the reviewer accepts or rejects a change. Changes on a removed entity carry no dependency, because applying `entity_removed` must remove the entity's remaining statements (Unit 5).
 4. **`total`** counts the items that match the filters. `summary` always covers the whole comparison, so filter chips can show counts.
 5. **`summary.total_changes`** is new.
 
@@ -94,30 +98,68 @@ Every other change reads `human`. The retention job purges statement proposals o
 
 Reviewer marks key on the project, `base`, `head` (as the client names them, usually branch names), and `change_id`. They survive sessions and new commits on the head.
 
-- **`GET /compare`** adds `decision` to each item: `{decision, edited_value, comment, user_id, updated_at, stale}`, or null. It adds `summary.by_decision`, which counts `accepted`, `rejected`, `pending`, and `undecided`, and a repeatable `decision` filter over the same four values. A mark's `stale` is true when it was made against an older head commit.
+- **`GET /compare`** includes `decision` on each item: `{decision, edited_value, comment, user_id, updated_at, state, superseded_by}`, or null. The repeatable `decision` filter also accepts `needs_renewal`, which selects live items with a stale mark or a `supersedes` field. `summary.needs_renewal` gives the count across the whole comparison. `summary.by_decision` keeps the existing accepted, rejected, pending, and undecided counts.
 - **`PUT /compare/decisions`** takes `{base, head, base_sha, head_sha, decisions: [{change_id, decision, edited_value?, comment?}]}`, at most 500 entries.
   - `decision` is `accepted`, `rejected`, or `pending` (reset).
   - `edited_value` is replacement text for a label, definition, or annotation that is `_added` or `_changed`. It keeps the change's language and datatype and requires `accepted`.
-- **`POST /compare/decisions/bulk`** takes `{base, head, base_sha, head_sha, filters: {change_type, language, origin, entity_type, decision}, decision, comment?}` and marks every matching change. It returns `{updated}`.
-- **`GET /compare/decisions?base=&head=`** lists every stored mark with `stale` and `orphaned`. A mark is orphaned when its change no longer exists between base and head.
+- **`POST /compare/decisions/preview`** takes `{base, head, base_sha, head_sha, decision, change_ids?, filters?, overwrite?}`. Supply exactly one of up to 500 explicit IDs or the same filters as `GET /compare`. Preview returns `will_change` (all marks the write would store), `will_overwrite` (accepted or rejected marks it would replace), `closure`, `reverses_rejections`, `overrides_acceptances`, and `multi_parent_entities` (the number of directly matched entities with more than one head parent). The first two lists hold `{change_id, iri, label, current_decision}`; `overrides_acceptances` omits the label. An unmarked change has `current_decision: null`. Preview stores nothing.
+- **`POST /compare/decisions/bulk`** takes `{base, head, base_sha, head_sha, filters, decision, comment?, overwrite?, expected_count?, reverse_rejections?}`. By default it selects only matching undecided changes, including marks reset to `pending`. To replace decided marks in the filter, set `overwrite: true`, include `accepted` or `rejected` in `filters.decision`, and pass the preview's `will_overwrite` as `expected_count`. A missing or mismatched count returns 409 with `detail.code: "count_mismatch"` and `detail.will_overwrite`. List view can clear decisions using `decision: "pending"` in filtered overwrite preview and bulk.
+- **PUT and bulk responses** return `{updated, closure_applied}`. Both writes store the closure and the selected decisions in the same transaction. A decided move partner requires the same bulk overwrite confirmation as a directly selected mark. Accepting changes also accepts required declarations. Rejecting an added entity also rejects its dependents, including edited acceptances. Move halves receive the same decision, including on reset. Superseded marks stay historical. A write that needs to accept a rejected dependency returns 409 with `detail.code: "closure_rejected"` and `detail.reverses_rejections` unless the client passes `reverse_rejections: true`.
+- **`GET /compare/decisions?base=&head=`** lists stored marks with the same `state` and `superseded_by` fields. `orphaned` flags missing changes with no explicit replacement.
 
-Both writes need editor or above. `base_sha` and `head_sha` are the commits the reviewer saw. If either ref has moved, the server stores nothing and answers 409 with the current SHAs. An unknown `change_id`, or an edit on a change that cannot take one, answers 422, and nothing in that request is stored.
+A mark is `current` when its change still exists and its dependency fingerprint matches. The fingerprint covers the sorted change IDs on each new declaration the change depends on. Legacy null fingerprints are treated as empty. A missing change or changed fingerprint makes the mark `stale`. An explicit replacement makes it `superseded` and sets `superseded_by` to the new change ID. The replacement item carries `supersedes: {change_id, decision, edited_value}` when the previous proposal was accepted or rejected. The replacement needs its own decision. The List view reads `state` to distinguish stale and superseded marks.
 
-With a `decision` filter, offset cursors can skip or repeat items when marks change between pages. Reload from the first page after deciding.
+Preview and both decision writes need editor or above. `base_sha` and `head_sha` are the commits the reviewer saw. If either ref has moved, the server stores nothing and answers 409 with the current SHAs. An unknown `change_id`, or an edit on a change that cannot take one, answers 422, and nothing in that request is stored.
+
+A cursor is scoped to the project and ref names even when the SHAs match. With a decision or origin filter, a membership change invalidates the cursor. Reload from the first page after a 409.
+
+## Tree
+
+All three routes use the same project read access, `base` and `head` refs as `GET /compare`. Their `kind` is `class` by default or `property` for the subproperty hierarchy.
+
+- **`GET /compare/tree`** takes the compare filters and an optional `parent` IRI. It returns `{base_sha, head_sha, parent, nodes, unplaced?}`. Omit `parent` to list roots. A parent outside the chosen hierarchy returns 404.
+- **`GET /compare/locate`** takes one `entity` IRI and returns `{paths}`. It returns up to ten root-to-entity IRI paths, preferring head-side parent links, or 404 if the entity is absent from the chosen hierarchy.
+- **`GET /compare/next`** takes the compare filters, optional `after` change ID, and `direction` (`next` by default or `prev`). It returns `{change, path}` in depth-first, label-sorted tree order, with each entity's changes in the usual compare order. When the `decision` filter is omitted, it selects undecided changes, including pending marks. An anchor remains valid when its decision changes. Without an anchor, next starts at the first match and prev at the last. At either end or with an unknown anchor, it returns `{change: null, path: []}`.
+
+A tree node has `iri`, `label`, `entity_type`, `status` (`added`, `removed`, `changed`, `moved`, `moved_from`, or `unchanged`), `moved_from` and `moved_to` IRI lists, `has_children`, and `counts`. The subtree counts are `matching`, `undecided`, `accepted`, `rejected`, and `ai`. The row counts are `self_matching`, `self_undecided`, `self_accepted`, `self_rejected`, and `self_ai`. AI counts include matching `ai` and `ai_edited` changes. Decision counts use current marks and treat unmarked items and current pending marks as undecided.
+
+The tree includes matching rows and their ancestors and counts a shared descendant once per subtree. A removed entity uses its base parent links. A matching move appears as `moved` under its head parents and as a terminal `moved_from` ghost under each old parent in scope. The ghost has zero counts. The structural changes count together as one decision unit at the head placement. Subtree filters can still select those structural items through an old parent or the moved entity. An empty parent list is represented by `[]`.
+
+At the roots only, `unplaced` holds `matching` and `undecided` counts for anonymous axioms and other changes with no class or property placement. Individuals use the List view's entity-type filter.
 
 ## Apply accepted changes
 
-`POST /api/v1/projects/{project_id}/compare/apply` takes `{base, head, base_sha, head_sha, title?, description?}` and returns 201 with `{branch, commit_sha, applied, pull_request_number, pull_request_id}`.
+`POST /api/v1/projects/{project_id}/compare/apply` takes `{base, head, base_sha, head_sha, title?, description?}` and returns 201 for a new PR or 200 when reusing an existing PR. Both responses include `{branch, commit_sha, applied, pull_request_number, pull_request_id, already_existed, left_out}`.
 
-The server starts from the base commit and applies every `accepted` change, removals first and then additions. An addition copies its statement from the head, with blank-node structures included, or uses the reviewer's edited value. An accepted `entity_removed` removes every statement about the entity. The server serializes the result deterministically, commits it to `review/<head>-<8 hex>` from the base commit, and opens a pull request into `base` through the normal pull request service. Merge, locks, and change history follow the existing path. Rejected, pending, and undecided changes stay out. The caller owns the new review branch, so an editor can delete it like any branch they created.
+The server starts from the base commit and applies current `accepted` changes whose declaration dependencies are also eligible, removals first and then additions. An addition copies its statement from the head, with blank-node structures included, or uses the reviewer's edited value. An accepted `entity_removed` removes every statement about the entity. The server serializes the result deterministically, commits it to `review/<head>-<8 hex>` from the base commit, and opens a pull request into `base` through the normal pull request service. Merge, locks, and change history follow the existing path. Rejected, pending, and undecided changes stay out. `left_out` counts unmarked and pending items under `undecided`, excluded acceptances under `stale` and `superseded` (including historical marks), and current acceptances dropped with an ineligible dependency under `dependency_left_out`. The caller owns the new review branch, so an editor can delete it like any branch they created.
 
 | Code | When |
 |---|---|
 | 403 | The caller is below editor. |
-| 409 | `base` or `head` moved since `base_sha` and `head_sha`; an accepted change no longer matches the head; or an accepted change refers to a blank structure the base holds more than once, so the server cannot tell which copy it means. |
+| 409 | `base` or `head` moved since `base_sha` and `head_sha`, the decisions changed during apply, materialization no longer matches the head, or an accepted change refers to a blank structure the base holds more than once, so the server cannot tell which copy it means. |
 | 413 | The applied ontology would exceed the 50 MiB review limit. Nothing is written. |
-| 422 | No accepted changes; `base` is not a branch; the project is not stored as Turtle; or an accepted change depends on an `entity_added` that is not accepted (`detail.missing_entity_changes` lists those IDs). |
+| 422 | No eligible acceptances, a base that is not a branch, or an ontology stored in a format other than Turtle. When missing dependencies exclude every eligible acceptance, `detail.missing_entity_changes` lists those IDs. |
 | 503 | The review branch could not be created. If opening the pull request fails, the branch is removed and that error is returned. |
+
+## Revise
+
+`POST /api/v1/projects/{project_id}/compare/revise` takes `{base, head, base_sha, head_sha, change_id}`. The caller needs editor access, and `head` must name a branch separate from the base and the default branch. The route uses the same model configuration, rate limit, budget reservation, and optional `X-BYO-API-Key` header as suggestion generation.
+
+The model proposes one replacement for an added or changed literal of origin `ai` or `ai_edited`. The replacement keeps the predicate, language tag, and datatype and commits to the draft branch. Its provenance has source `compare_revise`. A revision carries forward the old decision as history and starts the new proposal undecided.
+
+The 200 response is `{head_sha, change, supersedes: {change_id, decision}}`. `head_sha` is the new draft head. `supersedes.decision` is null when the old proposal had no mark. When the previous decision was accepted or rejected, `change.supersedes` also includes its edited value. Reload or invalidate compare data using the new head SHA before further writes.
+
+| Code | When |
+|---|---|
+| 400 | Missing model configuration or invalid provider configuration. |
+| 402 | The project budget or daily spending cap is exhausted. |
+| 403 | The caller cannot revise proposals or use LLM features. |
+| 404 | The change is absent from the comparison. |
+| 409 | A reviewed ref moved. Use the fresh SHAs in the ref conflict response. |
+| 422 | The head is immutable, or `detail.code` is `not_revisable` for a human or structural change. |
+| 429 | The daily role-based rate limit was reached. |
+| 502 | `detail.code` is `model_failed`. The output is unusable, including an existing value or a previously marked proposal ID. The draft and proposal ledger are unchanged. |
+| 503 | Pricing is unavailable or the revision could not be saved. |
 
 ## Draft intake
 
@@ -152,9 +194,9 @@ The server parses the file, normalizes it through the deterministic Turtle seria
 | Code | When |
 |---|---|
 | 404 | Unknown project, no history, an unresolvable ref, or no ontology file at a ref. |
-| 409 | The cursor was issued for other commits: a ref moved. Restart from the first page. |
+| 409 | A ref moved or the project, ref-name, entity, or subtree scope changed. Restart from the first page. |
 | 413 | More than 250,000 changed statements, or a blank structure past the depth or size limit. |
-| 422 | Bad parameters, a malformed cursor or one issued for other filters, an ontology that does not parse, or a blank-node structure the server cannot match (see below). |
+| 422 | Bad parameters, a malformed cursor or one issued for different non-scope filters, an ontology that does not parse, or a blank-node structure the server cannot match (see below). |
 
 The server matches blank nodes by content. It answers 422 when it cannot pin a change to one structure: a change to repeated identical blank structures, a change to a blank-node loop that no named entity reaches, or any loop reached from a named entity. It treats an unreached loop as unchanged only after it proves the match node by node; a loop over 500 blank nodes, or one too symmetric to prove within a few tries, answers 422 even when unchanged. It answers 413 for a blank structure deeper than 200 levels or larger than 1 MiB once rendered. Unchanged repeated structures and unchanged unreached loops compare normally and survive apply.
 

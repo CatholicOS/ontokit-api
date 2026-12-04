@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from ontokit.models.pull_request import PRStatus
 
@@ -27,7 +27,11 @@ CompareChangeType = Literal[
     "axiom_added",
     "axiom_removed",
 ]
+CompareIRI = Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9+.-]*:[^\s\x00]*$")]
 CompareOrigin = Literal["human", "ai", "ai_edited"]
+DecisionValue = Literal["accepted", "rejected", "pending"]
+DecisionFilter = Literal["accepted", "rejected", "pending", "undecided", "needs_renewal"]
+DecisionState = Literal["current", "stale", "superseded"]
 
 
 class CompareValue(BaseModel):
@@ -39,6 +43,14 @@ class CompareValue(BaseModel):
     value: str
     language: str | None = None
     datatype: str | None = None
+
+
+class SupersededDecision(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    change_id: str
+    decision: DecisionValue
+    edited_value: CompareValue | None = None
 
 
 class CompareEntity(BaseModel):
@@ -70,6 +82,7 @@ class CompareItem(BaseModel):
         description="IDs of new declaration changes this item depends on.",
     )
     decision: CompareDecisionMark | None = None
+    supersedes: SupersededDecision | None = None
 
 
 class ComparePullRequest(BaseModel):
@@ -88,6 +101,7 @@ class CompareSummary(BaseModel):
     entities_changed: int
     total_changes: int
     by_decision: dict[str, int] = Field(default_factory=dict)
+    needs_renewal: int = 0
     pull_request: ComparePullRequest | None = None
 
 
@@ -113,11 +127,12 @@ class DraftIntakeResponse(BaseModel):
     compare_url: str
 
 
-DecisionValue = Literal["accepted", "rejected", "pending"]
-DecisionFilter = Literal["accepted", "rejected", "pending", "undecided"]
+class _DecisionStateFields(BaseModel):
+    state: DecisionState = "current"
+    superseded_by: str | None = None
 
 
-class CompareDecisionMark(BaseModel):
+class CompareDecisionMark(_DecisionStateFields):
     model_config = ConfigDict(from_attributes=True)
 
     decision: DecisionValue
@@ -125,13 +140,13 @@ class CompareDecisionMark(BaseModel):
     comment: str | None = None
     user_id: str | None = None
     updated_at: str | None = None
-    stale: bool = Field(
-        default=False, description="The mark was made against a different base or head commit."
-    )
+
+
+_ChangeId = Annotated[str, StringConstraints(min_length=1, max_length=32, pattern=r"^[0-9a-f]+$")]
 
 
 class DecisionEntry(BaseModel):
-    change_id: str = Field(min_length=1, max_length=32, pattern=r"^[0-9a-f]+$")
+    change_id: _ChangeId
     decision: DecisionValue
     edited_value: str | None = Field(
         default=None,
@@ -150,6 +165,7 @@ class _DecisionTarget(BaseModel):
 
 class DecisionSetRequest(_DecisionTarget):
     decisions: list[DecisionEntry] = Field(min_length=1, max_length=500)
+    reverse_rejections: bool = False
 
 
 class CompareFilterSet(BaseModel):
@@ -157,20 +173,60 @@ class CompareFilterSet(BaseModel):
     language: list[str] = Field(default_factory=list, max_length=50)
     origin: list[CompareOrigin] = Field(default_factory=list, max_length=3)
     entity_type: list[str] = Field(default_factory=list, max_length=50)
-    decision: list[DecisionFilter] = Field(default_factory=list, max_length=4)
+    decision: list[DecisionFilter] = Field(default_factory=list, max_length=5)
+    entity: list[CompareIRI] = Field(default_factory=list, max_length=50)
+    subtree: CompareIRI | None = None
 
 
 class BulkDecisionRequest(_DecisionTarget):
     filters: CompareFilterSet
     decision: DecisionValue
     comment: str | None = Field(default=None, max_length=4_000)
+    overwrite: bool = False
+    expected_count: int | None = Field(default=None, ge=0)
+    reverse_rejections: bool = False
+
+
+class DecisionPreviewRequest(_DecisionTarget):
+    decision: DecisionValue
+    change_ids: list[_ChangeId] | None = Field(default=None, min_length=1, max_length=500)
+    filters: CompareFilterSet | None = None
+    overwrite: bool = False
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> DecisionPreviewRequest:
+        if (self.change_ids is None) == (self.filters is None):
+            raise ValueError("Supply either change_ids or filters")
+        if self.decision == "pending" and (self.filters is None or not self.overwrite):
+            raise ValueError("Previewing a reset requires filters and overwrite")
+        return self
+
+
+class DecisionPreviewMark(BaseModel):
+    change_id: str
+    iri: str
+    current_decision: DecisionValue | None
+
+
+class DecisionClosureMark(DecisionPreviewMark):
+    label: str
+
+
+class DecisionPreviewResponse(BaseModel):
+    will_change: int
+    will_overwrite: int
+    closure: list[DecisionClosureMark]
+    reverses_rejections: list[DecisionClosureMark]
+    overrides_acceptances: list[DecisionPreviewMark]
+    multi_parent_entities: int
 
 
 class DecisionSetResponse(BaseModel):
     updated: int
+    closure_applied: int
 
 
-class StoredDecision(BaseModel):
+class StoredDecision(_DecisionStateFields):
     change_id: str
     decision: DecisionValue
     edited_value: CompareValue | None = None
@@ -179,7 +235,6 @@ class StoredDecision(BaseModel):
     updated_at: str | None = None
     base_sha: str
     head_sha: str
-    stale: bool
     orphaned: bool = Field(description="The change no longer exists between base and head.")
 
 
@@ -204,6 +259,13 @@ class ApplyRequest(BaseModel):
     description: str | None = Field(default=None, max_length=20_000)
 
 
+class ApplyLeftOut(BaseModel):
+    undecided: int = 0
+    stale: int = 0
+    superseded: int = 0
+    dependency_left_out: int = 0
+
+
 class ApplyResponse(BaseModel):
     branch: str
     commit_sha: str
@@ -211,3 +273,67 @@ class ApplyResponse(BaseModel):
     pull_request_number: int
     pull_request_id: str
     already_existed: bool = Field(description="The pull request was reused or refreshed.")
+    left_out: ApplyLeftOut
+
+
+class ReviseRequest(_DecisionTarget):
+    change_id: str = Field(min_length=1, max_length=32, pattern=r"^[0-9a-f]+$")
+
+
+class RevisePreviousDecision(BaseModel):
+    change_id: str
+    decision: DecisionValue | None = None
+
+
+class ReviseResponse(BaseModel):
+    head_sha: str
+    change: CompareItem
+    supersedes: RevisePreviousDecision
+
+
+ReviewDirection = Literal["next", "prev"]
+ReviewNodeStatus = Literal["added", "removed", "changed", "moved", "moved_from", "unchanged"]
+
+
+class CompareUnplacedCounts(BaseModel):
+    matching: int
+    undecided: int
+
+
+class CompareTreeCounts(CompareUnplacedCounts):
+    accepted: int
+    rejected: int
+    ai: int
+    self_matching: int
+    self_undecided: int
+    self_accepted: int
+    self_rejected: int
+    self_ai: int
+
+
+class CompareTreeNode(BaseModel):
+    iri: str
+    label: str
+    entity_type: str
+    status: ReviewNodeStatus
+    moved_from: list[str]
+    moved_to: list[str]
+    has_children: bool
+    counts: CompareTreeCounts
+
+
+class CompareTreeResponse(BaseModel):
+    base_sha: str
+    head_sha: str
+    parent: str | None
+    nodes: list[CompareTreeNode]
+    unplaced: CompareUnplacedCounts | None = None
+
+
+class CompareLocateResponse(BaseModel):
+    paths: list[list[str]]
+
+
+class CompareNextResponse(BaseModel):
+    change: CompareItem | None
+    path: list[str]
