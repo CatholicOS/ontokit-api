@@ -297,6 +297,7 @@ class CompareFilters:
     entity: Sequence[str] = ()
     subtree: str | None = None
     hierarchy: CompareHierarchy = field(default_factory=CompareHierarchy, repr=False)
+    cursor_context: tuple[str, ...] = ()
     _scope: set[tuple[HierarchyKind, str]] | None = field(init=False, default=None, repr=False)
     _entities: set[str] = field(init=False, repr=False)
 
@@ -358,10 +359,10 @@ class CompareFilters:
         return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:16]
 
     def scope_fingerprint(self) -> str | None:
-        if not self.entity and self.subtree is None:
+        if not self.cursor_context and not self.entity and self.subtree is None:
             return None
         return hashlib.sha256(
-            json.dumps([sorted(self._entities), self.subtree]).encode()
+            json.dumps([self.cursor_context, sorted(self._entities), self.subtree]).encode()
         ).hexdigest()[:16]
 
 
@@ -973,7 +974,7 @@ def _decode_cursor(
     if type(offset) is not int or offset < 0:
         raise InvalidCompareCursor("The cursor is not valid.")
     if data.get("s") != filters.scope_fingerprint():
-        raise StaleCompareCursor("The entity scope has changed; restart from the first page.")
+        raise StaleCompareCursor("The comparison scope has changed; restart from the first page.")
     if fingerprint != filters.fingerprint():
         raise InvalidCompareCursor("The cursor belongs to different filters.")
     if (cursor_base, cursor_head) != (base_sha, head_sha):

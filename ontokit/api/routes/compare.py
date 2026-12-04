@@ -338,6 +338,7 @@ async def compare_refs(
         entity=entity or (),
         subtree=subtree,
         hierarchy=comparison.hierarchy,
+        cursor_context=(str(project_id), base, head),
     )
     try:
         page = page_items(

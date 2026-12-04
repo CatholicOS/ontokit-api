@@ -462,3 +462,18 @@ def test_review_tree_counts_follow_the_compare_ledger_revision(
         counts = updated.json()["nodes"][0]["counts"]
         assert (counts["matching"], counts["undecided"]) == (3, 0)
         assert overlay.await_count == 2
+
+
+@pytest.mark.usefixtures("project_service", "origins")
+def test_compare_cursor_is_bound_to_named_refs_even_when_the_shas_match(
+    authed_client: tuple[TestClient, AsyncMock], git: BareGitRepositoryService
+) -> None:
+    client, _ = authed_client
+    git.create_branch(PROJECT_ID, "other-draft", "draft")
+    params = {"base": "main", "head": "draft", "limit": 1}
+    page = client.get(URL, params=params)
+    assert page.status_code == 200, page.text
+    cursor = page.json()["next_cursor"]
+    assert cursor is not None
+    replay = client.get(URL, params={**params, "head": "other-draft", "cursor": cursor})
+    assert replay.status_code == 409, replay.text
