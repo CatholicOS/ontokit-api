@@ -96,3 +96,37 @@ def test_draft_body_limit_passes_a_fitting_body_through() -> None:
     response = _draft_probe(32, seen).post(DRAFT_PATH, content=b"x" * 32)
     assert response.status_code == 200
     assert response.json() == {"size": 32}
+
+
+@pytest.mark.asyncio
+async def test_signed_out_comparisons_queue_apart_from_reviewers() -> None:
+    import asyncio
+
+    from fastapi import HTTPException
+
+    from ontokit.api.routes import compare
+    from ontokit.core.auth import CurrentUser
+
+    release = asyncio.Event()
+
+    async def hold(user: CurrentUser | None) -> None:
+        async with compare._compute_slot(user):
+            await release.wait()
+
+    waiting = [asyncio.create_task(hold(None)) for _ in range(compare._MAX_ANONYMOUS_WAITERS)]
+    await asyncio.sleep(0)
+    try:
+        with pytest.raises(HTTPException) as refused:
+            async with compare._compute_slot(None):
+                pass
+        assert refused.value.status_code == 503
+        assert refused.value.headers == {"Retry-After": "10"}
+        # A signed-in reviewer is admitted while the signed-out queue is full.
+        reviewer = CurrentUser(id="u", email="u@example.test", name="U", username="u")
+        async with asyncio.timeout(1):
+            async with compare._compute_slot(reviewer):
+                pass
+    finally:
+        release.set()
+        await asyncio.gather(*waiting)
+    assert compare._anonymous_waiters == 0

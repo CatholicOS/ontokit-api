@@ -21,8 +21,13 @@ _EVENTS = {
     "truncate": "",
 }
 
+# These statements lock existing tables. Give up rather than queue every
+# later query behind a long reader; the deploy reruns the migration.
+_LOCK_TIMEOUT = "SET LOCAL lock_timeout = '5s'"
+
 
 def upgrade() -> None:
+    op.execute(_LOCK_TIMEOUT)
     op.create_table(
         "compare_ledger_revisions",
         sa.Column(
@@ -75,6 +80,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.execute(_LOCK_TIMEOUT)
     for table in _LEDGERS:
         for event in _EVENTS:
             op.execute(f"DROP TRIGGER compare_revision_{event} ON {table}")

@@ -9,6 +9,8 @@ import logging
 import os
 import re
 from collections import defaultdict, deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, cast
 from uuid import UUID, uuid4
@@ -99,6 +101,7 @@ from ontokit.services.compare_service import (
     CompareSummary as CompareSummaryData,
 )
 from ontokit.services.compare_tree_service import ReviewHierarchy, ReviewTree, review_tree
+from ontokit.services.llm.prompts.compare_revise import fits_revise_prompt
 from ontokit.services.ontology import FORMAT_MAP
 from ontokit.services.project_service import get_project_service
 from ontokit.services.pull_request_service import get_pull_request_service
@@ -124,6 +127,33 @@ MAX_REVIEW_SOURCE_BYTES = MAX_TURTLE_PAYLOAD_BYTES
 MAX_COMPARE_RESPONSE_BYTES = 8 * 1024 * 1024
 # Parsing two ontologies is CPU-heavy; bound concurrent fresh computations per process.
 _compute_slots = asyncio.Semaphore(2)
+# Signed-out readers of public projects compute in their own slot with a short
+# queue, so they cannot hold up the reviewers' reads and writes.
+_anonymous_slots = asyncio.Semaphore(1)
+_MAX_ANONYMOUS_WAITERS = 4
+_anonymous_waiters = 0
+
+
+@asynccontextmanager
+async def _compute_slot(user: CurrentUser | None) -> AsyncIterator[None]:
+    """Admit one fresh comparison; refuse a signed-out caller when the queue is full."""
+    global _anonymous_waiters
+    if user is not None:
+        async with _compute_slots:
+            yield
+        return
+    if _anonymous_waiters >= _MAX_ANONYMOUS_WAITERS:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "The comparison service is busy. Try again shortly, or sign in.",
+            headers={"Retry-After": "10"},
+        )
+    _anonymous_waiters += 1
+    try:
+        async with _anonymous_slots:
+            yield
+    finally:
+        _anonymous_waiters -= 1
 
 
 def get_git() -> GitRepositoryService:
@@ -270,7 +300,7 @@ async def _comparison(
             )
 
     try:
-        async with _compute_slots:
+        async with _compute_slot(user):
             result = await asyncio.to_thread(
                 _compute, git, project_id, filename, base_sha, head_sha
             )
@@ -1295,6 +1325,14 @@ async def revise_change(
             {
                 "code": "not_revisable",
                 "message": "Only added or changed AI literals can be revised.",
+            },
+        )
+    if not fits_revise_prompt(item.after.value):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            {
+                "code": "not_revisable",
+                "message": "This value is too long to revise with AI. Edit it by hand instead.",
             },
         )
     decisions = CompareDecisionService(db)
