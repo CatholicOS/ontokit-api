@@ -460,9 +460,17 @@ def _public(value: _Value | None) -> ChangeValue | None:
 
 def compare_graphs(base: Graph, head: Graph, *, max_changes: int | None = None) -> CompareResult:
     """Compute every entity-level change from ``base`` to ``head``."""
+    base_blank_roots: dict[_Statement, BNode] = {}
     head_blank_roots: dict[_Statement, BNode] = {}
-    base_statements = canonical_statements(base)
+    base_statements = canonical_statements(base, blank_roots=base_blank_roots)
     head_statements = canonical_statements(head, blank_roots=head_blank_roots)
+    retained_roots = [
+        (base_root, head_blank_roots[statement])
+        for statement, base_root in base_blank_roots.items()
+        if statement in head_blank_roots
+    ]
+    if retained_roots:
+        _match_blank_nodes(base, head, retained_roots)
     removed = base_statements - head_statements
     added = head_statements - base_statements
     if not removed and not added and len(base) != len(head):
@@ -918,9 +926,16 @@ def _retained_blank_nodes(
         if retained:
             pending.append((old, new))
 
+    return _match_blank_nodes(result, head, pending)
+
+
+def _match_blank_nodes(
+    base: Graph, head: Graph, pending: list[tuple[BNode, BNode]]
+) -> dict[BNode, BNode]:
+    """Find a one-to-one mapping for unchanged blank structures."""
     mapped: dict[BNode, BNode] = {}
     inverse: dict[BNode, BNode] = {}
-    base_canon, head_canon = _Canonicalizer(result), _Canonicalizer(head)
+    base_canon, head_canon = _Canonicalizer(base), _Canonicalizer(head)
     while pending:
         old, new = pending.pop()
         if mapped.get(new) == old:
@@ -928,7 +943,7 @@ def _retained_blank_nodes(
         if new in mapped or old in inverse:
             raise ApplyError("Cannot apply changes with ambiguous blank-node sharing")
         mapped[new], inverse[old] = old, new
-        old_groups, new_groups = _blank_children(result, old), _blank_children(head, new)
+        old_groups, new_groups = _blank_children(base, old), _blank_children(head, new)
         if old_groups.keys() != new_groups.keys():
             raise ApplyError("An unchanged blank-node anchor has different descendants")
         for predicate, old_children in old_groups.items():

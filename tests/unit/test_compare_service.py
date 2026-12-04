@@ -471,3 +471,16 @@ def test_anonymous_restriction_depends_on_new_referenced_entity() -> None:
     declaration = next(item for item in items if item.change_type == "entity_added")
     restriction = next(item for item in items if item.change_type == "edge_added")
     assert restriction.depends_on_ids == (declaration.change_id,)
+
+
+def test_changed_sharing_of_equivalent_blank_roots_is_not_omitted_from_compare() -> None:
+    base = _graph(
+        PREFIXES + ':A :p _:x . :B :p _:x . :C :p _:y . :D :p _:y . _:x :q "v" . _:y :q "v" .'
+    )
+    head = _graph(
+        PREFIXES
+        + ':A :p _:x . :C :p _:x . :B :p _:y . :D :p _:y . _:x :q "v" . _:y :q "v" .'
+        + ':A rdfs:label "A" .'
+    )
+    with pytest.raises(ValueError, match="ambiguous blank-node sharing"):
+        compare_graphs(base, head)
