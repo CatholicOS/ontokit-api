@@ -135,3 +135,18 @@ def test_rdf_nil_predicate_and_value_are_a_named_triple() -> None:
     named = _graph(PREFIXES + ":A rdf:nil rdf:nil .")
     for base, head in ((empty, named), (named, empty)):
         assert isomorphic(apply_accepted(base, head, compare_graphs(base, head).items), head)
+
+
+def test_review_serialization_preserves_absolute_iris_and_is_repeatable() -> None:
+    from ontokit.git import serialize_deterministic
+
+    text = """
+        <https://example.test/ontology> a <http://www.w3.org/2002/07/owl#Ontology> .
+        <https://example.test/ontology/Thing> <urn:property> _:shared .
+        <urn:other> <urn:property> _:shared .
+        _:shared <urn:label> "Shared" .
+    """
+    expected = _graph(text)
+    serialized = serialize_deterministic(expected)
+    assert isomorphic(_graph(serialized), expected)
+    assert serialized == serialize_deterministic(_graph(text))

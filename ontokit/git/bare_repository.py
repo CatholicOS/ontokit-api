@@ -14,8 +14,8 @@ from typing import Any, cast
 from uuid import UUID
 
 import pygit2
-from rdflib import Graph, URIRef
-from rdflib.compare import graph_diff, to_isomorphic
+from rdflib import BNode, Graph, URIRef
+from rdflib.compare import graph_diff, to_canonical_graph
 
 from ontokit.core.config import settings
 from ontokit.core.demo_targets import (
@@ -1435,10 +1435,14 @@ def _find_ontology_iri(graph: Graph) -> str | None:
     """Find the ontology IRI (subject of rdf:type owl:Ontology) for @base."""
     from rdflib.namespace import OWL, RDF
 
-    for subject in graph.subjects(RDF.type, OWL.Ontology):
-        if isinstance(subject, URIRef):
-            return str(subject)
-    return None
+    return min(
+        (
+            str(subject)
+            for subject in graph.subjects(RDF.type, OWL.Ontology)
+            if isinstance(subject, URIRef)
+        ),
+        default=None,
+    )
 
 
 def serialize_deterministic(graph: Graph) -> str:
@@ -1448,8 +1452,15 @@ def serialize_deterministic(graph: Graph) -> str:
     This ensures consistent diffs in version control.
     """
     base = _find_ontology_iri(graph)
-    iso_graph = to_isomorphic(graph)
-    return iso_graph.serialize(format="turtle", base=base)
+    if not any(isinstance(s, BNode) or isinstance(o, BNode) for s, _, o in graph):
+        return graph.serialize(format="turtle", base=base)
+
+    canonical = Graph()
+    for prefix, namespace in graph.namespaces():
+        canonical.bind(prefix, namespace, override=True)
+    for triple in to_canonical_graph(graph):
+        canonical.add(triple)
+    return canonical.serialize(format="turtle", base=base)
 
 
 def semantic_diff(old_graph: Graph, new_graph: Graph) -> dict[str, Any]:
