@@ -43,10 +43,6 @@ class _RequestBodyLimitMiddleware:
         raise NotImplementedError
 
     @staticmethod
-    def _allowed_content_type(_scope: Scope) -> bool:
-        return True
-
-    @staticmethod
     def _declared_length(scope: Scope) -> int | None:
         values = [
             value for name, value in scope.get("headers", []) if name.lower() == b"content-length"
@@ -84,10 +80,6 @@ class _RequestBodyLimitMiddleware:
         if declared is not None and declared > self.max_body_bytes:
             await self._respond(scope, receive, send, 413, "Request body too large")
             return
-        if not self._allowed_content_type(scope):
-            await self._respond(scope, receive, send, 415, "Expected multipart/form-data")
-            return
-
         body = bytearray()
         total = 0
         disconnected = False
@@ -153,13 +145,6 @@ class DraftIntakeBodyLimitMiddleware(_RequestBodyLimitMiddleware):
             and scope["method"] == "POST"
             and DRAFT_INTAKE_PATH_PATTERN.fullmatch(scope["path"]) is not None
         )
-
-    @staticmethod
-    def _allowed_content_type(scope: Scope) -> bool:
-        from starlette.datastructures import Headers
-
-        content_type = Headers(scope=scope).get("content-type", "")
-        return content_type.partition(";")[0].strip().lower() == "multipart/form-data"
 
 
 class RequestIDMiddleware(BaseHTTPMiddleware):
