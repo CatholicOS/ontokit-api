@@ -4,6 +4,7 @@ Owner decisions:
 
 - **2026-12-04:** hide reviewer comments and user IDs from signed-out readers. They still see the changes and whether each was accepted or rejected.
 - **2026-12-05:** "Hide author names and emails from signed-out readers on the older public-project pages (pull requests, revision history, branches, activity, contributors)", emails first.
+- **2026-12-05:** on public projects, pull request review and comment text stays visible to readers outside the project, with the names withheld. This is intended: the text gives people and agents the context of a change. See "Work product stays verbatim" below.
 
 ## Audience
 
