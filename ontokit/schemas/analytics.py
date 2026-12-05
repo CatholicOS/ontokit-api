@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from ontokit.models.change_event import ChangeOrigin
 
@@ -22,7 +22,7 @@ class ChangeEvent(BaseModel):
     entity_iri: str
     entity_type: str
     event_type: Literal["create", "update", "delete", "rename", "reparent", "deprecate"]
-    user_id: str
+    user_id: str | None = Field(description="Null for readers who are not project members.")
     user_name: str | None = None
     commit_hash: str | None = None
     origin: ChangeOrigin = ChangeOrigin.HUMAN
@@ -48,7 +48,7 @@ class ChangesWindow(BaseModel):
 
 
 class ChangeAuthor(BaseModel):
-    user_id: str
+    user_id: str | None
     user_name: str | None
 
 

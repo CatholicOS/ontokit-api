@@ -24,6 +24,7 @@ from ontokit.core.config import settings
 from ontokit.core.database import async_session_maker, engine
 from ontokit.git.bare_repository import BareGitRepositoryService
 from ontokit.models.ai_proposed_statement import AIProposedStatement
+from ontokit.models.branch_metadata import BranchMetadata
 from ontokit.models.project import Project, ProjectMember
 from ontokit.services.compare_service import compare_cache
 
@@ -177,8 +178,19 @@ async def test_review_applies_only_accepted_changes_as_a_pull_request(project_id
                 PullRequest.pr_number == result["pull_request_number"],
             )
         )
+        owners = dict(
+            (
+                await db.execute(
+                    select(BranchMetadata.branch_name, BranchMetadata.created_by_id).where(
+                        BranchMetadata.project_id == project_id
+                    )
+                )
+            ).all()
+        )
     assert pull_request is not None
     assert (pull_request.source_branch, pull_request.target_branch) == (result["branch"], "main")
+    # The caller owns both generated branches, so an editor may delete them.
+    assert owners == {draft["branch"]: USER.id, result["branch"]: USER.id}
 
 
 @pytest.mark.asyncio

@@ -10,7 +10,7 @@ from uuid import UUID
 import pytest
 from fastapi.testclient import TestClient
 
-from ontokit.core.auth import get_current_user_optional
+from ontokit.core.auth import CurrentUser, get_current_user_optional
 from ontokit.main import app
 from ontokit.models.project import Project, ProjectMember
 from ontokit.schemas.analytics import (
@@ -19,6 +19,7 @@ from ontokit.schemas.analytics import (
     EntityHistoryResponse,
     HotEntity,
     ProjectActivity,
+    ProjectChangesResponse,
     TopEditor,
 )
 
@@ -346,23 +347,25 @@ def test_change_feeds_allow_visible_anonymous_projects(
         git.return_value.get_repository.side_effect = get_repository
         if path == "changes":
             method = change_service.return_value.list_changes = AsyncMock(
-                return_value={
-                    "window": {
-                        "days": 7,
-                        "since": "2026-11-13T00:00:00Z",
-                        "until": "2026-11-20T00:00:00Z",
-                        "branch": "trunk",
-                    },
-                    "summary": {
-                        "total_events": 0,
-                        "entities_changed": 0,
-                        "by_net_change": {"added": 0, "modified": 0, "removed": 0},
-                        "by_origin": {"human": 0, "ai": 0, "ai_edited": 0, "system": 0},
-                        "authors": [],
-                    },
-                    "items": [],
-                    "next_cursor": None,
-                }
+                return_value=ProjectChangesResponse.model_validate(
+                    {
+                        "window": {
+                            "days": 7,
+                            "since": "2026-11-13T00:00:00Z",
+                            "until": "2026-11-20T00:00:00Z",
+                            "branch": "trunk",
+                        },
+                        "summary": {
+                            "total_events": 0,
+                            "entities_changed": 0,
+                            "by_net_change": {"added": 0, "modified": 0, "removed": 0},
+                            "by_origin": {"human": 0, "ai": 0, "ai_edited": 0, "system": 0},
+                            "authors": [],
+                        },
+                        "items": [],
+                        "next_cursor": None,
+                    }
+                )
             )
         else:
             method = change_service.return_value.list_changed_entities = AsyncMock(
@@ -388,6 +391,13 @@ def test_change_feeds_allow_visible_anonymous_projects(
                 "event_type": ["create", "update"],
                 "limit": 3,
             }
+            # Filtering by author would confirm who wrote what, so it needs a member.
+            assert client.get(route, params=filters).status_code == 403
+
+            async def member() -> CurrentUser:
+                return CurrentUser(id="member-1", roles=[])
+
+            app.dependency_overrides[get_current_user_optional] = member
             assert client.get(route, params=filters).status_code == 200
             assert {key: method.await_args.kwargs[key] for key in filters} == filters
             git.return_value.get_repository.assert_called_once()

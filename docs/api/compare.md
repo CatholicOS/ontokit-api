@@ -100,7 +100,7 @@ Every other change reads `human`. The retention job purges statement proposals o
 
 Reviewer marks key on the project, `base`, `head` (as the client names them, usually branch names), and `change_id`. They survive sessions and new commits on the head.
 
-- **`GET /compare`** includes `decision` on each item: `{decision, edited_value, comment, user_id, updated_at, state, superseded_by}`, or null. The repeatable `decision` filter also accepts `needs_renewal`, which selects live items with a stale mark or a `supersedes` field. `summary.needs_renewal` gives the count across the whole comparison. `summary.by_decision` keeps the existing accepted, rejected, pending, and undecided counts.
+- **`GET /compare`** includes `decision` on each item: `{decision, edited_value, comment, user_id, updated_at, state, superseded_by}`, or null. Signed-out and non-member readers receive `comment` and `user_id` as null; see the contract's Reader privacy section. The repeatable `decision` filter also accepts `needs_renewal`, which selects live items with a stale mark or a `supersedes` field. `summary.needs_renewal` gives the count across the whole comparison. `summary.by_decision` keeps the existing accepted, rejected, pending, and undecided counts.
 - **`PUT /compare/decisions`** takes `{base, head, base_sha, head_sha, decisions: [{change_id, decision, edited_value?, comment?}], reverse_rejections?, orphan_policy?, orphan_parent?}`, at most 500 entries.
   - `decision` is `accepted`, `rejected`, or `pending` (reset).
   - `edited_value` is replacement text for a label, definition, or annotation that is `_added` or `_changed`. It keeps the change's language and datatype and requires `accepted`.
@@ -164,12 +164,13 @@ At the roots only, `unplaced` holds `matching` and `undecided` counts for anonym
 
 `POST /api/v1/projects/{project_id}/compare/apply` takes `{base, head, base_sha, head_sha, title?, description?}` and returns 201 for a new PR or 200 when reusing an existing PR. Both responses include `{branch, commit_sha, applied, pull_request_number, pull_request_id, already_existed, left_out}`.
 
-The server starts from the base commit and applies current `accepted` changes whose declaration dependencies are also eligible, removals first and then additions. An addition copies its statement from the head, with blank-node structures included, or uses the reviewer's edited value. An accepted `entity_removed` removes every statement about the entity. The server serializes the result deterministically, commits it to `review/<head>-<8 hex>` from the base commit, and opens a pull request into `base` through the normal pull request service. Merge, locks, and change history follow the existing path. Rejected, pending, and undecided changes stay out. `left_out` counts unmarked and pending items under `undecided`, excluded acceptances under `stale` and `superseded` (including historical marks), and current acceptances dropped with an ineligible dependency under `dependency_left_out`. `left_out.needs_parent` gives the count of distinct classes flagged or excluded for missing an eligible named parent. When no changes are eligible and this count is positive, the 422 body reports `{detail: {message: "No changes are eligible to apply", left_out}}`.
+The server starts from the base commit and applies current `accepted` changes whose declaration dependencies are also eligible, removals first and then additions. An addition copies its statement from the head, with blank-node structures included, or uses the reviewer's edited value. An accepted `entity_removed` removes every statement about the entity. The server serializes the result deterministically, commits it to `review/<head>-<8 hex>` from the base commit, and opens a pull request into `base` through the normal pull request service. Merge, locks, and change history follow the existing path. Rejected, pending, and undecided changes stay out. `left_out` counts unmarked and pending items under `undecided`, excluded acceptances under `stale` and `superseded` (including historical marks), and current acceptances dropped with an ineligible dependency under `dependency_left_out`. `left_out.needs_parent` gives the count of distinct classes flagged or excluded for missing an eligible named parent. When no changes are eligible and this count is positive, the 422 body reports `{detail: {message: "No changes are eligible to apply", left_out}}`. The caller owns the new review branch, so an editor can delete it like any branch they created.
 
 | Code | When |
 |---|---|
 | 403 | The caller is below editor. |
-| 409 | `base` or `head` moved since `base_sha` and `head_sha`, the decisions changed during apply, or materialization no longer matches the head. |
+| 409 | `base` or `head` moved since `base_sha` and `head_sha`, the decisions changed during apply, materialization no longer matches the head, or an accepted change refers to a blank structure the base holds more than once, so the server cannot tell which copy it means. |
+| 413 | The applied ontology would exceed the 50 MiB review limit. Nothing is written. |
 | 422 | No eligible acceptances, a base that is not a branch, or an ontology stored in a format other than Turtle. When missing dependencies exclude every eligible acceptance, `detail.missing_entity_changes` lists those IDs. |
 | 503 | The review branch could not be created. If opening the pull request fails, the branch is removed and that error is returned. |
 
@@ -204,7 +205,7 @@ The 200 response is `{head_sha, change, supersedes: {change_id, decision}}`. `he
 | `base` | no | Branch to draft from; default branch if omitted. |
 | `model` | no | Name of the model that produced the draft, stored with each proposal. |
 
-The server parses the file, normalizes it through the deterministic Turtle serializer, and commits it to `draft/<name>-<first 8 hex of batch_id>`. It records every added and removed statement under one `batch_id`, and returns:
+The server parses the file, normalizes it through the deterministic Turtle serializer, and commits it to `draft/<name>-<first 8 hex of batch_id>`. It records every added and removed statement under one `batch_id`, records the caller as the branch's owner, and returns:
 
 ```json
 {"branch": "draft/spanish-labels-1a2b3c4d", "base": "main", "base_sha": "…", "head_sha": "…",
@@ -227,8 +228,10 @@ The server parses the file, normalizes it through the deterministic Turtle seria
 |---|---|
 | 404 | Unknown project, no history, an unresolvable ref, or no ontology file at a ref. |
 | 409 | A ref moved or the project, ref-name, entity, or subtree scope changed. Restart from the first page. |
-| 413 | More than 250,000 changed statements. |
-| 422 | Bad parameters, a malformed cursor or one issued for different non-scope filters, or an ontology that does not parse. |
+| 413 | More than 250,000 changed statements, or a blank structure past the depth or size limit. |
+| 422 | Bad parameters, a malformed cursor or one issued for different non-scope filters, an ontology that does not parse, or a blank-node structure the server cannot match (see below). |
+
+The server matches blank nodes by content. It answers 422 when it cannot pin a change to one structure: a change to repeated identical blank structures, a change to a blank-node loop that no named entity reaches, or any loop reached from a named entity. It treats an unreached loop as unchanged only after it proves the match node by node; a loop over 500 blank nodes, or one too symmetric to prove within a few tries, answers 422 even when unchanged. It answers 413 for a blank structure deeper than 200 levels or larger than 1 MiB once rendered. Unchanged repeated structures and unchanged unreached loops compare normally and survive apply.
 
 ## Cost
 

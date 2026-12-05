@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import ModuleType
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from uuid import UUID
 
 import pytest
@@ -22,6 +22,7 @@ from ontokit.api.routes.compare import get_git
 from ontokit.git.bare_repository import BareGitRepositoryService
 from ontokit.main import app
 from ontokit.models import CompareDecision
+from ontokit.models.branch_metadata import BranchMetadata
 from ontokit.services.compare_service import compare_cache
 
 PROJECT_ID = UUID("12345678-1234-5678-1234-567812345678")
@@ -401,7 +402,8 @@ class TestApplyRoute:
         git: BareGitRepositoryService,
         pull_requests: AsyncMock,
     ) -> None:
-        client, _ = authed_client
+        client, session = authed_client
+        session.add = Mock()
         listing = _listing(client)
         spanish, french = _item(listing, "es"), _item(listing, "fr")
         edge = next(i for i in listing["items"] if i["change_type"] == "edge_added")
@@ -436,6 +438,33 @@ class TestApplyRoute:
         assert values == [("es", "Contrato"), ("fr", "Contrat juridique")]
         repo = git.get_repository(PROJECT_ID)
         assert repo.get_branch_commit_hash(data["branch"]) == data["commit_sha"]
+        owners = [
+            call.args[0]
+            for call in session.add.call_args_list
+            if isinstance(call.args[0], BranchMetadata)
+        ]
+        assert [(o.project_id, o.branch_name, o.created_by_id) for o in owners] == [
+            (PROJECT_ID, data["branch"], "test-user-id")
+        ]
+
+    def test_oversized_result_is_refused_before_any_branch(
+        self,
+        authed_client: tuple[TestClient, AsyncMock],
+        git: BareGitRepositoryService,
+        pull_requests: AsyncMock,
+    ) -> None:
+        client, _ = authed_client
+        listing = _listing(client)
+        _decide(
+            client,
+            listing,
+            [{"change_id": _item(listing, "es")["change_id"], "decision": "accepted"}],
+        )
+        with patch("ontokit.api.routes.compare.MAX_REVIEW_RESULT_BYTES", 10):
+            response = client.post(APPLY, json=_target(listing))
+        assert response.status_code == 413, response.text
+        pull_requests.assert_not_awaited()
+        assert [b.name for b in git.list_branches(PROJECT_ID)] == ["draft", "main"]
 
     def test_nothing_accepted(
         self,
@@ -1256,7 +1285,12 @@ def test_orphan_preview_matches_conflict_without_writing(
             },
         )
     assert response.status_code == 409, response.text
-    assert response.json() == {"detail": {"code": "orphans_need_decision", "orphans": orphans}}
+    cascade = preview.json()["cascade"]
+    assert cascade["will_overwrite"] == {"accepted": 0, "rejected": 0}
+    assert cascade["changes"] > 0
+    assert response.json() == {
+        "detail": {"code": "orphans_need_decision", "orphans": orphans, "cascade": cascade}
+    }
     assert list(store.scalars(select(CompareDecision))) == []
 
 
@@ -1550,3 +1584,96 @@ def test_bulk_accept_checks_left_out_parent_link_then_reparents(
     assert moved.status_code == 200, moved.text
     assert moved.json()["head_sha"] != listing["head_sha"]
     assert _change(_listing(client), "Child")["decision"]["decision"] == "accepted"
+
+
+def _accept_child(client: TestClient, listing: dict) -> str:
+    child = _change(listing, "Child")["change_id"]
+    response = client.put(
+        DECISIONS,
+        json={
+            **_target(listing),
+            "decisions": [
+                {"change_id": item["change_id"], "decision": "accepted"}
+                for item in listing["items"]
+                if item["entity"]["iri"].endswith(("#Parent", "#Child"))
+            ],
+        },
+    )
+    assert response.status_code == 200, response.text
+    return child
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_cascade_overturning_accepted_mark_needs_overwrite(
+    orphan_review: tuple[TestClient, dict], store: Session, bulk: bool
+) -> None:
+    client, listing = orphan_review
+    child = _accept_child(client, listing)
+    parent = _change(listing, "Parent")
+    if bulk:
+        # Bulk selects only undecided changes, so reopen the parent's declaration first.
+        reopened = client.put(
+            DECISIONS,
+            json={
+                **_target(listing),
+                "decisions": [{"change_id": parent["change_id"], "decision": "pending"}],
+            },
+        )
+        assert reopened.status_code == 200, reopened.text
+    target = _target(listing)
+    filters = {"entity": [parent["entity"]["iri"]], "change_type": ["entity_added"]}
+    ask = {**target, "decision": "rejected"}
+
+    preview = client.post(
+        f"{DECISIONS}/preview",
+        json={**ask, "change_ids": [parent["change_id"]]},
+    ).json()
+    refused = preview["cascade"]
+    assert refused["will_overwrite"]["accepted"] >= 1
+
+    def write(**extra: object) -> object:
+        if bulk:
+            scope = {**filters, "decision": ["undecided", "accepted"]} if extra else filters
+            return client.post(
+                f"{DECISIONS}/bulk",
+                json={**ask, "filters": scope, "orphan_policy": "reject_descendants", **extra},
+            )
+        return client.put(
+            DECISIONS,
+            json={
+                **target,
+                "decisions": [{"change_id": parent["change_id"], "decision": "rejected"}],
+                "orphan_policy": "reject_descendants",
+                **extra,
+            },
+        )
+
+    marks_before = {r.change_id: r.decision for r in store.scalars(select(CompareDecision))}
+    response = write()
+    assert response.status_code == 409, response.text  # type: ignore[attr-defined]
+    detail = response.json()["detail"]  # type: ignore[attr-defined]
+    assert detail["code"] == "count_mismatch"
+    assert detail["cascade"] == refused
+    assert {r.change_id: r.decision for r in store.scalars(select(CompareDecision))} == marks_before
+    assert marks_before[child] == "accepted"
+
+    response = write(overwrite=True, **({"expected_count": 2} if bulk else {}))
+    assert response.status_code == 200, response.text  # type: ignore[attr-defined]
+    stored = {r.change_id: r.decision for r in store.scalars(select(CompareDecision))}
+    assert stored[child] == "rejected"
+
+
+def test_cascade_without_accepted_marks_needs_no_overwrite(
+    orphan_review: tuple[TestClient, dict],
+) -> None:
+    client, listing = orphan_review
+    parent = _change(listing, "Parent")
+    response = client.put(
+        DECISIONS,
+        json={
+            **_target(listing),
+            "decisions": [{"change_id": parent["change_id"], "decision": "rejected"}],
+            "orphan_policy": "reject_descendants",
+        },
+    )
+    assert response.status_code == 200, response.text

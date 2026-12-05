@@ -26,6 +26,7 @@ from ontokit.core.database import get_db
 from ontokit.core.limits import MAX_TURTLE_PAYLOAD_BYTES
 from ontokit.git import GitRepositoryService, get_git_service, serialize_deterministic
 from ontokit.git.bare_repository import BranchHeadMismatchError
+from ontokit.models.branch_metadata import BranchMetadata
 from ontokit.models.compare_decision import CompareDecision
 from ontokit.models.pull_request import PRStatus, PullRequest
 from ontokit.schemas.compare import (
@@ -45,6 +46,7 @@ from ontokit.schemas.compare import (
     CompareSummary,
     CompareTreeResponse,
     CompareValue,
+    DecisionCascade,
     DecisionClosureMark,
     DecisionFilter,
     DecisionListResponse,
@@ -113,6 +115,11 @@ from ontokit.services.llm.prompts.compare_revise import fits_revise_prompt
 from ontokit.services.ontology import FORMAT_MAP
 from ontokit.services.project_service import get_project_service
 from ontokit.services.pull_request_service import get_pull_request_service
+from ontokit.services.review_privacy import (
+    can_see_reviewer_identity,
+    redact_compare_item,
+    redact_stored_decision,
+)
 from ontokit.services.statement_origin_service import (
     COMPARE_REPARENT_SOURCE,
     StatementOriginService,
@@ -133,6 +140,8 @@ MAX_COMPARE_CHANGES = 250_000
 # Page size cap: the response cap for one call.
 MAX_COMPARE_PAGE = 500
 MAX_REVIEW_SOURCE_BYTES = MAX_TURTLE_PAYLOAD_BYTES
+# An applied review must stay small enough for compare to read it back.
+MAX_REVIEW_RESULT_BYTES = MAX_REVIEW_SOURCE_BYTES
 MAX_COMPARE_RESPONSE_BYTES = 8 * 1024 * 1024
 # Parsing two ontologies is CPU-heavy; bound concurrent fresh computations per process.
 _compute_slots = asyncio.Semaphore(2)
@@ -262,6 +271,8 @@ class _Comparison:
     review_cache_key: tuple[str, ...] | None = None
     head_is_branch: bool = False
     role: str | None = None
+    # Fails closed: only `_comparison` grants it, after the project lookup.
+    reviewer_visible: bool = False
 
 
 async def _comparison(
@@ -279,6 +290,7 @@ async def _comparison(
     """Check access, resolve both refs, and return the origin-tagged items."""
     project = await get_project_service(db).get(project_id, user)
     role = project.user_role
+    reviewer_visible = can_see_reviewer_identity(project, user)
     if require_editor and role not in _EDITOR_ROLES:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Must be an editor or higher to review")
     if not project.source_file_path or not git.repository_exists(project_id):
@@ -306,6 +318,7 @@ async def _comparison(
                 page_summary=cached.page_summary,
                 hierarchy=cached.hierarchy,
                 review_cache_key=(*page_key, str(revision)),
+                reviewer_visible=reviewer_visible,
             )
 
     try:
@@ -327,7 +340,13 @@ async def _comparison(
         ) from exc
 
     if hierarchy_only:
-        return _Comparison(base_sha, head_sha, [], hierarchy=result.hierarchy)
+        return _Comparison(
+            base_sha,
+            head_sha,
+            [],
+            hierarchy=result.hierarchy,
+            reviewer_visible=reviewer_visible,
+        )
     items = await StatementOriginService(db).tag(project_id, result, head_branch=head_branch)
     if revision is not None:
         items = await decisions.apply_states(items, project_id, base, head)
@@ -349,6 +368,7 @@ async def _comparison(
             page_summary=page_summary,
             hierarchy=result.hierarchy,
             review_cache_key=(*page_key, str(revision)),
+            reviewer_visible=reviewer_visible,
         )
     return _Comparison(
         base_sha,
@@ -359,7 +379,18 @@ async def _comparison(
         hierarchy=result.hierarchy,
         head_is_branch=head_is_branch,
         role=role,
+        reviewer_visible=reviewer_visible,
     )
+
+
+def _audience_item(item: Any, comparison: _Comparison) -> CompareItem:
+    """Shape one item for this caller; the cached item itself stays unredacted."""
+    shaped = CompareItem.model_validate(item)
+    return shaped if comparison.reviewer_visible else redact_compare_item(shaped)
+
+
+def _audience_decision(comparison: _Comparison, mark: StoredDecision) -> StoredDecision:
+    return mark if comparison.reviewer_visible else redact_stored_decision(mark)
 
 
 def _value(value: Any) -> CompareValue | None:
@@ -458,7 +489,7 @@ async def compare_refs(
         head_sha=comparison.head_sha,
         summary=summary,
         total=page.total,
-        items=[CompareItem.model_validate(item) for item in page.items],
+        items=[_audience_item(item, comparison) for item in page.items],
         next_cursor=page.next_cursor,
     )
     content = response.model_dump_json().encode()
@@ -643,7 +674,7 @@ async def next_compare_change(
         (item,) = decisions.hydrate([item], marks)
     return _review_json(
         CompareNextResponse(
-            change=CompareItem.model_validate(item) if item is not None else None, path=path
+            change=_audience_item(item, comparison) if item is not None else None, path=path
         )
     )
 
@@ -815,7 +846,65 @@ def _require_reversal_confirmation(plan: DecisionPlan, reverse_rejections: bool)
         )
 
 
-def _orphan_conflict(plan: DecisionPlan) -> HTTPException:
+def _cascade_plan(
+    items: list[CompareItemData],
+    hierarchy: CompareHierarchy,
+    direct: list[DecisionInput],
+    plan: DecisionPlan,
+) -> DecisionPlan | None:
+    """Re-plan a selection with ``reject_descendants``; None when it cannot resolve."""
+    if (
+        not plan.orphans
+        or plan.acceptance_orphans
+        or any(not orphan.added_in_draft for orphan in plan.orphans)
+    ):
+        return None
+    parents = ReviewParents(items, hierarchy)
+    roots = {orphan.iri for orphan in plan.orphans}
+    cascade = roots | parents.descendants(roots, added_only=True)
+    direct_ids = {entry.change_id for entry in direct}
+    return _decision_plan(
+        items,
+        hierarchy,
+        [
+            *direct,
+            *(
+                DecisionInput(parents.added[iri], "rejected")
+                for iri in sorted(cascade)
+                if parents.added[iri] not in direct_ids
+            ),
+        ],
+    )
+
+
+def _cascade_summary(
+    items: list[CompareItemData],
+    hierarchy: CompareHierarchy,
+    direct: list[DecisionInput],
+    plan: DecisionPlan,
+) -> tuple[DecisionPlan, DecisionCascade] | None:
+    """Count what the cascade writes beyond the plan, and which stored marks it replaces."""
+    try:
+        cascaded = _cascade_plan(items, hierarchy, direct, plan)
+    except HTTPException:
+        return None
+    if cascaded is None or cascaded.orphans:
+        return None
+    by_id = {item.change_id: item for item in items}
+    extra = [by_id[key] for key in cascaded.inputs.keys() - plan.inputs.keys()]
+    summary = DecisionCascade.model_validate(
+        {
+            "changes": len(extra),
+            "will_overwrite": {
+                "accepted": sum(current_decision(item) == "accepted" for item in extra),
+                "rejected": sum(current_decision(item) == "rejected" for item in extra),
+            },
+        }
+    )
+    return cascaded, summary
+
+
+def _orphan_conflict(plan: DecisionPlan, cascade: DecisionCascade | None = None) -> HTTPException:
     return HTTPException(
         status.HTTP_409_CONFLICT,
         {
@@ -823,18 +912,24 @@ def _orphan_conflict(plan: DecisionPlan) -> HTTPException:
             "orphans": [
                 DecisionOrphan.model_validate(orphan).model_dump() for orphan in plan.orphans
             ],
+            "cascade": cascade.model_dump() if cascade is not None else None,
         },
     )
 
 
 def _require_orphan_policy(
-    plan: DecisionPlan, request: BulkDecisionRequest | DecisionSetRequest
+    plan: DecisionPlan,
+    request: BulkDecisionRequest | DecisionSetRequest,
+    items: list[CompareItemData],
+    hierarchy: CompareHierarchy,
+    direct: list[DecisionInput],
 ) -> None:
     if plan.orphans and (
         request.orphan_policy is None
         or (plan.acceptance_orphans and request.orphan_policy != "reparent")
     ):
-        raise _orphan_conflict(plan)
+        summary = _cascade_summary(items, hierarchy, direct, plan)
+        raise _orphan_conflict(plan, summary[1] if summary else None)
 
 
 def _invalid_parent(message: str) -> HTTPException:
@@ -1102,25 +1197,20 @@ async def _write_decision_plan(
                 project_id, db, git, user, request, comparison, items, plan, direct_ids
             )
         if policy == "reject_descendants":
-            if any(not orphan.added_in_draft for orphan in plan.orphans):
+            summary = _cascade_summary(items, comparison.hierarchy, direct, plan)
+            if summary is None:
                 raise _orphan_conflict(plan)
-            parents = ReviewParents(items, comparison.hierarchy)
-            roots = {orphan.iri for orphan in plan.orphans}
-            cascade = roots | parents.descendants(roots, added_only=True)
-            plan = _decision_plan(
-                items,
-                comparison.hierarchy,
-                [
-                    *direct,
-                    *(
-                        DecisionInput(parents.added[iri], "rejected")
-                        for iri in sorted(cascade)
-                        if parents.added[iri] not in direct_ids
-                    ),
-                ],
-            )
-            if plan.orphans:
-                raise _orphan_conflict(plan)
+            cascaded, cascade = summary
+            if cascade.will_overwrite.accepted and not request.overwrite:
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    {
+                        "code": "count_mismatch",
+                        "will_overwrite": plan.will_overwrite,
+                        "cascade": cascade.model_dump(),
+                    },
+                )
+            plan = cascaded
         if policy == "leave_undecided":
             affected = {key for orphan in plan.orphans for key in orphan.change_ids}
             for item in items:
@@ -1178,6 +1268,11 @@ async def preview_decisions(
         overrides_acceptances=[_preview_mark(item) for item in plan.overrides_acceptances],
         multi_parent_entities=plan.multi_parent_entities,
         orphans=[DecisionOrphan.model_validate(orphan) for orphan in plan.orphans],
+        cascade=(
+            summary[1]
+            if (summary := _cascade_summary(items, comparison.hierarchy, inputs, plan))
+            else None
+        ),
     )
 
 
@@ -1207,7 +1302,7 @@ async def set_decisions(
         await _require_current_refs(git, project_id, request.base, request.head, comparison)
         items = await _marked_items(db, project_id, request.base, request.head, comparison)
         plan = _decision_plan(items, comparison.hierarchy, inputs)
-        _require_orphan_policy(plan, request)
+        _require_orphan_policy(plan, request, items, comparison.hierarchy, inputs)
         return await _write_decision_plan(
             project_id, db, git, user, request, comparison, items, inputs, plan
         )
@@ -1239,7 +1334,7 @@ async def set_decisions_by_filter(
             comment=request.comment,
         )
         plan = _decision_plan(items, comparison.hierarchy, inputs)
-        _require_orphan_policy(plan, request)
+        _require_orphan_policy(plan, request, items, comparison.hierarchy, inputs)
         move_overwrites = {
             current_decision(item)
             for item in plan.closure
@@ -1288,18 +1383,23 @@ async def list_decisions(
         base_sha=comparison.base_sha,
         head_sha=comparison.head_sha,
         items=[
-            StoredDecision(
-                change_id=mark.change_id,
-                decision=mark.decision,  # type: ignore[arg-type]
-                edited_value=_value(mark.edited_value),
-                comment=mark.comment,
-                user_id=mark.user_id,
-                updated_at=mark.updated_at.isoformat() if mark.updated_at else None,
-                base_sha=mark.base_sha,
-                head_sha=mark.head_sha,
-                state=index.state(mark.change_id, mark.dependency_fingerprint, mark.superseded_by),
-                superseded_by=mark.superseded_by,
-                orphaned=mark.change_id not in index.items and mark.superseded_by is None,
+            _audience_decision(
+                comparison,
+                StoredDecision(
+                    change_id=mark.change_id,
+                    decision=mark.decision,  # type: ignore[arg-type]
+                    edited_value=_value(mark.edited_value),
+                    comment=mark.comment,
+                    user_id=mark.user_id,
+                    updated_at=mark.updated_at.isoformat() if mark.updated_at else None,
+                    base_sha=mark.base_sha,
+                    head_sha=mark.head_sha,
+                    state=index.state(
+                        mark.change_id, mark.dependency_fingerprint, mark.superseded_by
+                    ),
+                    superseded_by=mark.superseded_by,
+                    orphaned=mark.change_id not in index.items and mark.superseded_by is None,
+                ),
             )
             for mark in marks
         ],
@@ -1323,7 +1423,10 @@ def _build_review(
     filename = comparison.filename
     base_graph = parse_review_graph(repo.read_file(comparison.base_sha, filename), filename)
     head_graph = parse_review_graph(repo.read_file(comparison.head_sha, filename), filename)
-    return serialize_deterministic(apply_accepted(base_graph, head_graph, accepted)).encode()
+    content = serialize_deterministic(apply_accepted(base_graph, head_graph, accepted)).encode()
+    if len(content) > MAX_REVIEW_RESULT_BYTES:
+        raise CompareTooLarge("The applied ontology would exceed the 50 MiB review limit.")
+    return content
 
 
 async def _find_apply_request(
@@ -1497,6 +1600,8 @@ async def apply_accepted_changes(
                 )
             except ApplyError as exc:
                 raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+            except CompareTooLarge as exc:
+                raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, str(exc)) from exc
             await _require_current_refs(git, project_id, request.base, request.head, comparison)
             current_marks = await CompareDecisionService(db).load(
                 project_id, request.base, request.head
@@ -1528,6 +1633,14 @@ async def apply_accepted_changes(
                         git.create_branch, project_id, branch, comparison.base_sha
                     )
                     created = True
+                    db.add(
+                        BranchMetadata(
+                            project_id=project_id,
+                            branch_name=branch,
+                            created_by_id=user.id,
+                            created_by_name=user.name,
+                        )
+                    )
                 elif prior_head is not None:
                     await asyncio.to_thread(
                         _discard_interrupted_apply,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from uuid import UUID
 
 import pytest
@@ -14,6 +14,7 @@ from rdflib import Graph
 from ontokit.api.routes.drafts import get_git
 from ontokit.git.bare_repository import BareGitRepositoryService
 from ontokit.main import app
+from ontokit.models.branch_metadata import BranchMetadata
 from ontokit.services.compare_service import compare_cache
 
 PROJECT_ID = UUID("12345678-1234-5678-1234-567812345678")
@@ -105,6 +106,7 @@ class TestDraftIntake:
         record: AsyncMock,
     ) -> None:
         client, session = authed_client
+        session.add = Mock()
         response = _post(client, ENRICHED_XML, "enriched.owl", name="Spanish labels!", model="m-1")
         assert response.status_code == 201, response.text
         data = response.json()
@@ -132,6 +134,13 @@ class TestDraftIntake:
         assert len(kwargs["items"]) == 4
         assert rate.await_args.args[1:] == (str(PROJECT_ID), "test-user-id", "editor")
         session.commit.assert_awaited()
+        owner = session.add.call_args.args[0]
+        assert isinstance(owner, BranchMetadata)
+        assert (owner.project_id, owner.branch_name, owner.created_by_id) == (
+            PROJECT_ID,
+            data["branch"],
+            "test-user-id",
+        )
         assert compare_cache.get(
             (str(PROJECT_ID), "ontology.ttl", data["base_sha"], data["head_sha"])
         )
