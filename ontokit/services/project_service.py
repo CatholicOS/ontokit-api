@@ -950,19 +950,35 @@ class ProjectService:
 
         return MemberListResponse(items=items, total=len(items))
 
-    async def add_member(
-        self, project_id: UUID, member: MemberCreate, user: CurrentUser
-    ) -> MemberResponse:
-        """Add a member to a project."""
+    async def require_member_manager(
+        self,
+        project_id: UUID,
+        user: CurrentUser,
+        *,
+        detail: str = "Only owner or admin can manage members",
+    ) -> None:
+        """Require that ``user`` may add members to ``project_id``.
+
+        The project's owner and admins qualify, and so do superadmins. The
+        add-member endpoint and the user search behind its autocomplete share
+        this one rule, so the search never reveals accounts to anyone who could
+        not add them. Raises 404 for an unknown or hidden project, and 403 for
+        a demo project or a caller without an administrative role.
+        """
         project = await self._get_project(project_id)
         require_user_managed_project(project)
         user_role = self._get_user_role(project, user)
 
         if user_role not in ("owner", "admin") and not user.is_superadmin:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Only owner or admin can add members",
-            )
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+
+    async def add_member(
+        self, project_id: UUID, member: MemberCreate, user: CurrentUser
+    ) -> MemberResponse:
+        """Add a member to a project."""
+        await self.require_member_manager(
+            project_id, user, detail="Only owner or admin can add members"
+        )
 
         # Check if user is already a member
         existing = await self.db.execute(
