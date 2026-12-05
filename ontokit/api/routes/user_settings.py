@@ -27,7 +27,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ontokit.core.auth import RequiredUser
+from ontokit.core.auth import RequiredUser, require_authenticated_identity
 from ontokit.core.database import get_db
 from ontokit.core.encryption import decrypt_token
 from ontokit.models.user_github_token import UserGitHubToken
@@ -121,7 +121,7 @@ async def list_github_repos(
 
 @router.get("/search", response_model=UserSearchResponse)
 async def search_users(
-    user: RequiredUser,  # noqa: ARG001
+    user: RequiredUser,
     user_service: Annotated[UserService, Depends(get_user_service)],
     q: str = Query(..., min_length=2, description="Search query for username, email, or name"),
     limit: int = Query(default=10, ge=1, le=50),
@@ -129,7 +129,10 @@ async def search_users(
     """Search Zitadel users by username, email, or display name.
 
     Requires authentication. Returns matching users for the add-member autocomplete.
+    The shared browse-only identity under ``AUTH_MODE=disabled`` is refused: it
+    stands for signed-out readers, who must not look up names or emails.
     """
+    require_authenticated_identity(user)
     results, total = await user_service.search_users(query=q, limit=limit)
 
     items = [

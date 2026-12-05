@@ -80,7 +80,7 @@ class ProjectResponse(ProjectBase):
     """Schema for project responses."""
 
     id: UUID
-    owner_id: str
+    owner_id: str | None = Field(description="Null for readers who are not project members.")
     owner: ProjectOwner | None = None
     created_at: datetime
     updated_at: datetime | None = None
@@ -214,8 +214,12 @@ class RevisionCommit(BaseModel):
     hash: str
     short_hash: str
     message: str = Field(..., max_length=5000)
-    author_name: str = Field(..., max_length=255)
-    author_email: str = Field(..., max_length=320)
+    author_name: str | None = Field(
+        ..., max_length=255, description="Null for readers who are not project members."
+    )
+    author_email: str | None = Field(
+        ..., max_length=320, description="Null for readers who are not project members."
+    )
     timestamp: str
     is_merge: bool = False
     merged_branch: str | None = None

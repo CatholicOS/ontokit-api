@@ -24,7 +24,13 @@ from ontokit.schemas.analytics import (
 )
 from ontokit.services.change_event_service import ChangeEventService, InvalidChangesCursor
 from ontokit.services.project_service import get_project_service
-from ontokit.services.review_privacy import can_see_reviewer_identity, redact_changes
+from ontokit.services.reader_privacy import (
+    can_see_identity,
+    redact_activity,
+    redact_changes,
+    redact_contributors,
+    redact_entity_history,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +47,7 @@ _TextFilter = Annotated[list[_QueryText] | None, Query(max_length=_MAX_FILTER_VA
 async def _verify_access(project_id: UUID, db: AsyncSession, user: CurrentUser | None) -> bool:
     """Check read access; return whether the caller may see author identity."""
     project = await get_project_service(db).get(project_id, user)
-    return can_see_reviewer_identity(project, user)
+    return can_see_identity(project, user)
 
 
 def _default_branch(project_id: UUID) -> str:
@@ -149,9 +155,13 @@ async def get_project_activity(
     user: OptionalUser,
     days: int = Query(default=30, ge=1, le=365),
 ) -> ProjectActivity:
-    """Get project activity over time."""
-    await _verify_access(project_id, db, user)
-    return await service.get_activity(project_id, days)
+    """Get project activity over time.
+
+    Readers who are not project members receive the counts with `top_editors` empty.
+    """
+    sees_authors = await _verify_access(project_id, db, user)
+    activity = await service.get_activity(project_id, days)
+    return activity if sees_authors else redact_activity(activity)
 
 
 @router.get(
@@ -167,10 +177,15 @@ async def get_entity_history(
     branch: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
 ) -> EntityHistoryResponse:
-    """Get change history for a specific entity."""
-    await _verify_access(project_id, db, user)
+    """Get change history for a specific entity.
+
+    Readers who are not project members receive events with `user_id` and
+    `user_name` null.
+    """
+    sees_authors = await _verify_access(project_id, db, user)
     decoded_iri = unquote(iri)
-    return await service.get_entity_history(project_id, decoded_iri, branch, limit)
+    history = await service.get_entity_history(project_id, decoded_iri, branch, limit)
+    return history if sees_authors else redact_entity_history(history)
 
 
 @router.get(
@@ -200,6 +215,10 @@ async def get_contributors(
     user: OptionalUser,
     days: int = Query(default=30, ge=1, le=365),
 ) -> list[ContributorStats]:
-    """Get contributor statistics."""
-    await _verify_access(project_id, db, user)
-    return await service.get_contributors(project_id, days)
+    """Get contributor statistics.
+
+    Readers who are not project members receive an empty list.
+    """
+    sees_authors = await _verify_access(project_id, db, user)
+    contributors = await service.get_contributors(project_id, days)
+    return contributors if sees_authors else redact_contributors(contributors)

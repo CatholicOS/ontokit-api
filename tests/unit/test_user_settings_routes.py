@@ -155,6 +155,26 @@ class TestSearchUsers:
         finally:
             app.dependency_overrides.pop(get_user_service, None)
 
+    def test_search_users_refuses_auth_disabled_identity(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """AUTH_MODE=disabled hands every signed-out caller one shared identity;
+        it must not look up other accounts' names and emails."""
+        monkeypatch.setattr("ontokit.core.auth.settings.auth_mode", "disabled")
+        mock_user_svc = AsyncMock(spec=UserService)
+        app.dependency_overrides[get_user_service] = lambda: mock_user_svc
+        try:
+            response = TestClient(app).get("/api/v1/users/search", params={"q": "alice"})
+        finally:
+            app.dependency_overrides.pop(get_user_service, None)
+        assert response.status_code == 403
+        mock_user_svc.search_users.assert_not_awaited()
+
+    def test_search_users_refuses_signed_out_caller(self) -> None:
+        """No bearer token in an authenticated mode is a 401."""
+        response = TestClient(app).get("/api/v1/users/search", params={"q": "alice"})
+        assert response.status_code == 401
+
     def test_search_users_query_too_short(
         self, authed_client: tuple[TestClient, AsyncMock]
     ) -> None:

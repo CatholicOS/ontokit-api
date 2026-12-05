@@ -4,7 +4,7 @@ All paths below are relative to `/api/v1/projects/{project_id}`, where `project_
 
 ## Reader privacy
 
-Owner decision, 2026-12-04: hide comments and user IDs from signed-out readers. They still see the changes and whether each was accepted or rejected.
+Owner decision, 2026-12-04: hide comments and user IDs from signed-out readers. They still see the changes and whether each was accepted or rejected. On 2026-12-05 the owner extended the rule to author names and emails on the older routes (pull requests, revisions, branches, activity, contributors, members, project owner, normalization runs); [Reader privacy](reader-privacy.md) holds the full route table, the rules, and what cannot be redacted.
 
 A caller sees reviewer and author identity only when signed in with a project role (viewer, editor, admin, or owner) or as a superadmin. Everyone else is a redacted reader: signed-out callers, auth-disabled anonymous identities, and signed-in callers with no membership in the project. A signed-in non-member is redacted because the project role model gives that caller no viewer standing; a public project only lets them read.
 
@@ -16,8 +16,11 @@ For a redacted reader, these fields stay present and read null (or an empty list
 | `GET /compare/next` | `change.decision.comment`, `change.decision.user_id` |
 | `GET /compare/decisions` | `items[].comment`, `items[].user_id` |
 | `GET /analytics/changes` | `items[].events[].user_id`, `items[].events[].user_name`, `items[].authors` (empty list), `summary.authors` (empty list) |
+| `GET /analytics/entity/{iri}/history` | `events[].user_id`, `events[].user_name` |
+| `GET /analytics/activity` | `top_editors` (empty list) |
+| `GET /analytics/contributors` | the whole list (empty list) |
 
-`GET /compare/tree`, `GET /compare/locate`, and `GET /analytics/changed-entities` carry no reviewer or author identity for any caller. `GET /analytics/changes?author=` returns 403 to a redacted reader, because a filtered feed would confirm who wrote what. `user_id` on `Mark` (and `user_id` on the other schemas listed above) is therefore `string | null` for every caller; clients must tolerate null. Caches hold the full rows; redaction runs on each response after the cache read, so one caller's body never reaches another audience.
+`GET /compare/tree`, `GET /compare/locate`, and `GET /analytics/changed-entities` carry no reviewer or author identity for any caller. `GET /analytics/changes?author=` returns 403 to a redacted reader, because a filtered feed would confirm who wrote what. `user_id` on `Mark` (and `user_id` on the other schemas listed above) is therefore `string | null` for every caller; clients must tolerate null. Caches hold the full rows; redaction runs on each response after the cache read, in `ontokit/services/reader_privacy.py`, and returns a copy, so one caller's body never reaches another audience. Redacted events keep `commit_hash`: the routes that map a hash to its author are redacted for the same readers.
 
 ## References, filters, and decision state
 

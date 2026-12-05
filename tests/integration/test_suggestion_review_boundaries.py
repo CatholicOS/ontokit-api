@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from ontokit.api.routes import pull_requests, suggestions
 from ontokit.core.auth import CurrentUser, get_current_user, get_current_user_optional
+from ontokit.core.database import get_db
 from ontokit.models.notification import Notification
 from ontokit.models.project import Project, ProjectMember
 from ontokit.models.pull_request import PullRequest, PullRequestReview
@@ -154,7 +155,13 @@ async def _client(
     app.include_router(pull_requests.router)
     original_overrides = app.dependency_overrides
     user = CurrentUser(id=user_id, name=f"Synthetic {user_id}")
+
+    async def session() -> AsyncIterator[AsyncSession]:
+        yield db
+
     app.dependency_overrides = {
+        # Route dependencies (the reader-privacy membership check) share the test session.
+        get_db: session,
         get_current_user: lambda: user,
         get_current_user_optional: lambda: user,
         suggestions.get_service: lambda: SuggestionService(db, git),

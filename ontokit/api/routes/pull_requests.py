@@ -38,6 +38,14 @@ from ontokit.schemas.pull_request import (
 )
 from ontokit.services.github_sync import GITHUB_PROJECT_SYNC_TASK, github_project_sync_job_id
 from ontokit.services.pull_request_service import PullRequestService, get_pull_request_service
+from ontokit.services.reader_privacy import (
+    SeesIdentity,
+    redact_comments,
+    redact_pr_commits,
+    redact_pull_request,
+    redact_pull_request_list,
+    redact_reviews,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +80,7 @@ async def list_pull_requests(
     project_id: UUID,
     service: Annotated[PullRequestService, Depends(get_service)],
     user: OptionalUser,
+    sees_identity: SeesIdentity,
     status_filter: str | None = Query(
         default=None, alias="status", description="Filter by status: 'open', 'merged', 'closed'"
     ),
@@ -84,11 +93,20 @@ async def list_pull_requests(
 
     - Viewers and above can see all PRs
     - Use status filter to show only open, merged, or closed PRs
-    - Use author_id filter to show PRs by a specific user
+    - Use author_id filter to show PRs by a specific user (project members only)
+
+    Readers who are not project members receive `author_id`, `author`,
+    `merged_by`, and `merged_by_user` as null.
     """
-    return await service.list_pull_requests(
+    if author_id and not sees_identity:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Filtering by author requires project membership",
+        )
+    prs = await service.list_pull_requests(
         project_id, user, status_filter=status_filter, author_id=author_id, skip=skip, limit=limit
     )
+    return prs if sees_identity else redact_pull_request_list(prs)
 
 
 @router.post(
@@ -118,13 +136,16 @@ async def get_pull_request(
     pr_number: int,
     service: Annotated[PullRequestService, Depends(get_service)],
     user: OptionalUser,
+    sees_identity: SeesIdentity,
 ) -> PRResponse:
     """
     Get a pull request by number.
 
-    Returns full PR details including review and comment counts.
+    Returns full PR details including review and comment counts. Readers who
+    are not project members receive the author and merger fields as null.
     """
-    return await service.get_pull_request(project_id, pr_number, user)
+    pr = await service.get_pull_request(project_id, pr_number, user)
+    return pr if sees_identity else redact_pull_request(pr)
 
 
 @router.patch("/{project_id}/pull-requests/{pr_number}", response_model=PRResponse)
@@ -245,11 +266,15 @@ async def list_reviews(
     pr_number: int,
     service: Annotated[PullRequestService, Depends(get_service)],
     user: OptionalUser,
+    sees_identity: SeesIdentity,
 ) -> ReviewListResponse:
     """
     List reviews for a pull request.
+
+    Readers who are not project members receive `reviewer_id` and `reviewer` as null.
     """
-    return await service.list_reviews(project_id, pr_number, user)
+    reviews = await service.list_reviews(project_id, pr_number, user)
+    return reviews if sees_identity else redact_reviews(reviews)
 
 
 @router.post(
@@ -287,13 +312,16 @@ async def list_comments(
     pr_number: int,
     service: Annotated[PullRequestService, Depends(get_service)],
     user: OptionalUser,
+    sees_identity: SeesIdentity,
 ) -> CommentListResponse:
     """
     List comments for a pull request.
 
-    Returns top-level comments with their replies nested.
+    Returns top-level comments with their replies nested. Readers who are not
+    project members receive `author_id` and `author` as null at every level.
     """
-    return await service.list_comments(project_id, pr_number, user)
+    comments = await service.list_comments(project_id, pr_number, user)
+    return comments if sees_identity else redact_comments(comments)
 
 
 @router.post(
@@ -369,13 +397,17 @@ async def get_pr_commits(
     pr_number: int,
     service: Annotated[PullRequestService, Depends(get_service)],
     user: OptionalUser,
+    sees_identity: SeesIdentity,
 ) -> PRCommitListResponse:
     """
     Get commits included in a pull request.
 
     Returns commits that are in the source branch but not in the target branch.
+    Readers who are not project members receive `author_name` and
+    `author_email` as null, and messages without email-bearing trailers.
     """
-    return await service.get_pr_commits(project_id, pr_number, user)
+    commits = await service.get_pr_commits(project_id, pr_number, user)
+    return commits if sees_identity else redact_pr_commits(commits)
 
 
 @router.get(

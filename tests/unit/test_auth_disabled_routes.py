@@ -17,6 +17,7 @@ from ontokit.api.routes.normalization import get_service as get_normalization_pr
 from ontokit.api.routes.projects import get_service as get_project_service
 from ontokit.core.auth import ANONYMOUS_USER, get_current_user, get_current_user_with_token
 from ontokit.main import app
+from ontokit.schemas.project import ProjectListResponse
 from tests.unit.test_route_uniqueness import build_pr_party_app
 
 PROJECT_ID = "11111111-1111-1111-1111-111111111111"
@@ -272,7 +273,7 @@ async def test_project_list_remains_available(
 ) -> None:
     service = MagicMock()
     service.list_accessible = AsyncMock(
-        return_value={"items": [], "total": 0, "unfiltered_total": 0, "skip": 0, "limit": 20}
+        return_value=ProjectListResponse(items=[], total=0, unfiltered_total=0, skip=0, limit=20)
     )
 
     async def stub() -> MagicMock:
