@@ -127,3 +127,99 @@ Fixed earlier in the stream (see `docs/reviews/2026-12-04-pr89-full-review.md`);
 2. **Superseded marks.** Whether a mark stays historical when its content reappears (the stream's contract says yes), or becomes decidable again.
 3. **Graph alias.** Whether any deployed web build calls `/ontology/graph/{iri}`; if so, approve an alias.
 4. **Release timing.** Approval of the migration window and the API-before-web order above.
+
+## Final review before merge (2026-12-04, evening)
+
+**Verdict: ready to merge to `dev`.** The owner answered every question below, one review defect was fixed, and all gates pass on the code head. Production stays a separate step.
+
+### What changed since the report above
+
+The release branch merged the stream again (merge commit, no force-push). Three pull requests landed in the stream after this report: #96 (cascade overwrite guard and race tests), #97 (reviewer privacy), and #91 (apply size limit, branch owners, blank-node refusals). #94 (orphan policy) sat in the stream already. `dev` gained no commit. No migration arrived: `alembic/` matches the reviewed tree and the single head stays `c4e6a8b0d2f4`, so the lock analysis above stands unchanged.
+
+### Owner decisions (recorded 2026-12-04)
+
+1. **Reviewer privacy.** Hide reviewer comments and user IDs from signed-out readers. #97 implements it.
+2. **Superseded decisions** stay historical.
+3. **Graph route.** No alias.
+4. **Rollout order.** Back up, migrate at low traffic, deploy the API, then deploy the web client. Roll back by redeploying the previous images, never by a schema downgrade.
+5. **Merge.** Both stream branches may merge to `dev` once open pull requests land and checks pass. Production stays a separate step.
+
+### Findings
+
+**Fixed (P1): blank-node sharing could change unseen, and apply could write the wrong graph.** #91 let compare proceed when repeated indistinguishable blank nodes or unrooted cyclic components stayed the same on both sides. It compared counts and renderings, which cannot tell which copy a second reference points at. Three results followed, each reproduced with small graphs and a random fuzz checked against `rdflib.compare.isomorphic`:
+- Two axiom roots sharing one leaf, against the same roots with separate leaves, compared as "no changes".
+- A new reference to one of two equal sibling nodes, where a third statement also referred to one sibling, applied without error in some runs and attached the reference to the wrong node.
+- An unrooted cycle that shared a node with a rooted structure lost that sharing on apply.
+
+The earlier code refused all of these graphs. The fix restores the refusal for the risky subset only: compare raises when either graph holds repeated or cyclic blank nodes **and** any blank node with more than one reference, and equal siblings pair in order only when neither graph shares a blank node. Ordinary OWL (two classes carrying identical restrictions, repeated list members, unchanged repeated structures) still compares and applies. Five unit tests pin the cases. After the fix, two 45-second fuzz runs (about 130,000 graph pairs) found no unseen change and no wrong apply, with about 31,000 correct applies.
+
+**Reviewed, no defect found.**
+- **Orphan policy and cascade (#94, #96).** `reject_descendants` re-plans the whole selection, refuses when the re-plan still leaves an orphan, and now needs `overwrite` before it overturns an accepted mark. The plan and the write run under the branch lock after a current-ref check. The race tests pass on PostgreSQL.
+- **Privacy (#97).** `GET /compare`, `/compare/next`, and `/compare/decisions` strip `comment` and `user_id` from every decision mark; `GET /analytics/changes` nulls event `user_id` and `user_name`, empties both author lists, and answers 403 to an `author` filter from a non-member. `/compare/tree`, `/compare/locate`, and `/analytics/changed-entities` carry no identity. Audience: signed-out callers and signed-in callers without a membership read the redacted form; members and superadmins read everything. Redaction runs on a per-caller copy after the cache lookup; the caches hold rows, never response bodies, and no route sets a cache header. No compare filter keys on reviewer or comment. Apply puts no reviewer comment or reviewer name into a commit message, pull request title, or description; comments feed only a snapshot hash.
+- **Apply size limit (#91).** An applied result above 50 MiB answers 413 before any branch or commit.
+- **Branch owners (#91).** Draft intake and apply add the owner row in the same transaction as the branch; a failed run deletes the branch and rolls the row back. A merge that deletes the source branch, and the branch delete route, remove the row. A closed pull request keeps its branch and its row.
+
+**Open (P3).**
+- A redacted mark keeps `updated_at` and any `edited_value` (the reviewer's replacement text). Both describe the change, but a reviewer wrote the text.
+- Redacted `analytics/changes` events keep `commit_hash`; the older revisions route maps a hash to an author (see below).
+- An unchanged unrooted component with two independent symmetries is refused (pinning handles one). Matching cost has no cap on component count: twenty 500-node rings took about 13 s.
+- A cycle-free graph with repeated blank nodes and an unrelated shared blank node is now refused; the earlier code refused it too.
+
+### Older routes that still show identity to signed-out readers (not changed; owner to decide)
+
+These routes exist on `dev` today and sit outside the privacy decision as recorded. On a public project they answer signed-out callers with:
+
+| Route (under `/api/v1/projects/{project_id}`) | Identity returned |
+| --- | --- |
+| `GET /analytics/entity/{iri}/history` | event `user_id`, `user_name`, `commit_hash` |
+| `GET /analytics/activity` | `top_editors[]`: `user_id`, `user_name` |
+| `GET /analytics/contributors` | `user_id`, `user_name` per contributor |
+| `GET /analytics/hot-entities` | `editor_count` only (a number) |
+| `GET /revisions` | commit `author_name`, `author_email`, message |
+| `GET /branches` | `created_by_id`, `created_by_name`, last commit message |
+| `GET /pull-requests`, `/pull-requests/{n}` | `author_id`, `author` (ID, name, email), `merged_by`, title, description |
+| `GET /pull-requests/{n}/reviews` | `reviewer_id`, review body |
+| `GET /pull-requests/{n}/comments` | `author_id`, `author` (ID, name, email), comment body, replies |
+| `GET /pull-requests/{n}/commits` | commit `author_name`, `author_email`, message |
+| `GET /projects`, `GET /projects/{id}` | `owner_id` |
+| `GET /normalization/history`, `/normalization/runs/{run_id}` | `triggered_by` (user ID) |
+| `GET /members` (signed-in callers only, members or not) | member `user_id`, name, email |
+
+The stream feeds three of them more data:
+- Apply and draft intake record the acting editor as branch owner, which `GET /branches` returns.
+- Apply opens a pull request authored by the acting editor, so the pull request routes return that editor's ID, name, and account email.
+- The change-history reconciler credits merged and imported changes to members, so entity history, activity, and contributors list more names.
+
+Commit author email defaults to a no-reply alias unless the user opted in to a verified address. The lint, quality, and index websockets send status events without identity.
+
+### Gates
+
+All ran locally on code head `520623fb` (the merge plus the fix). The only later commit adds this section.
+
+| Gate | Command | Result |
+| --- | --- | --- |
+| Lint, format, mypy, pyright | `box-run --max 8G -- bash scripts/ci-local.sh` | exit 0: ruff passed, 218 files formatted, mypy clean on 217 files, pyright 0 errors |
+| Unit suite | `env -u GIT_REPOS_BASE_PATH -u DATABASE_URL -u REDIS_URL box-run --max 8G -- uv run --locked python -m pytest tests/unit -q` | 4,595 passed, 1 skipped, exit 0 |
+| Integration suite | `box-run --max 8G -- uv run --locked python -m pytest tests/integration -q -rs` against disposable PostgreSQL 17 (pgvector) and Redis 7 containers on loopback ports | 205 passed, 6 skipped (notification sockets need a second service pair), exit 0. An earlier run on the merge commit, sharing the machine with the lint and unit jobs, had 1 failure; its name went unrecorded, and the suite passed when run alone. |
+| Migrations | `alembic heads`; `upgrade i7j8k9l0m1n2`, `upgrade head`, `downgrade i7j8k9l0m1n2`, `upgrade head` | single head `c4e6a8b0d2f4`; every step exit 0; no new revision since the report |
+| Production image | `docker build -f Dockerfile.prod`; container on the disposable services with `APP_ENV=production` | built; `GET /health` 200 `{"status":"healthy"}`; non-root user; no `scripts/` or `tests/` directory, neither smoke script on the filesystem, `import scripts.compare_review_smoke_server` fails |
+| Secrets | `gitleaks git --log-opts=origin/dev..HEAD` | 120 commits scanned, no leaks |
+| Machine-local paths | search of `git diff origin/dev..HEAD` for `/home/` | none (one match: this report's own gate row) |
+
+Containers and the image built for these runs were removed.
+
+### Rollout and rollback (owner-approved)
+
+1. Back up the production database and note the current migration head.
+2. Migrate at low traffic: one instance runs `alembic upgrade head`; replicas set `RUN_MIGRATIONS=0`. Rerun a step that aborts on `lock_timeout`, then confirm no invalid index remains.
+3. Deploy the API.
+4. Deploy the web client.
+5. Watch for `compare_apply_failed`, `compare_apply_recovered`, and deadlock reports for several days.
+
+**Rollback.** Redeploy the previous web build, the previous API image, or both. Leave the schema in place: the old image ignores the new tables and columns, and a downgrade destroys the review decisions, AI proposal ledger, and change-origin data.
+
+### Still unproven
+
+- The items under "Not proven" above.
+- Exhaustive correctness of blank-node matching: the fuzz covers small graphs (up to five blank nodes, eight statements).
+- The six notification-socket integration tests, which need a second service pair.
