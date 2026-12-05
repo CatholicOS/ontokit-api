@@ -26,9 +26,10 @@ For a redacted reader:
 - emails, names, and user IDs read null (field names stay present);
 - lists of people (``top_editors``, contributors, ``authors``, members) read
   ``[]``; counts that identify nobody stay;
-- commit messages lose trailer lines that carry an email address
-  (``Co-authored-by: Name <a@b>``, ``Signed-off-by: ...``), and any other email
-  address in a commit message reads ``[email hidden]``. Pull request titles,
+- commit messages lose trailer lines that name a person (``Co-authored-by``,
+  ``Signed-off-by``, ``Reviewed-by`` and the like, with or without an email
+  address) or carry an email address, and any other email address in a commit
+  message reads ``[email hidden]``. Pull request titles,
   descriptions, and review and comment bodies are the project's work product
   and stay verbatim.
 """
@@ -80,9 +81,18 @@ EMAIL_PLACEHOLDER = "[email hidden]"
 
 _Run = TypeVar("_Run", bound=BaseModel)
 
-_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_EMAIL = re.compile(
+    # A dotted domain, or any address inside angle brackets ("<root@buildhost>").
+    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|<[^<>@\s]+@[^<>@\s]+>"
+)
 # A git trailer: "Token: value", where the token holds no spaces.
 _TRAILER = re.compile(r"^\s*[A-Za-z][A-Za-z0-9-]*\s*:\s")
+# Trailers that name a person; they go even when they carry no email address.
+_PERSON_TRAILER = re.compile(
+    r"^\s*(?:co-authored|signed-off|reviewed|acked|tested|reported|suggested|helped|"
+    r"approved|reported-and-tested)-by\s*:|^\s*cc\s*:",
+    re.IGNORECASE,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -139,9 +149,13 @@ SeesIdentity = Annotated[bool, Depends(_sees_identity_dependency)]
 
 
 def redact_commit_message(message: str) -> str:
-    """Drop email-bearing trailer lines and mask any other email address."""
+    """Drop person and email-bearing trailer lines and mask any other email address."""
     lines = message.split("\n")
-    kept = [line for line in lines if not (_TRAILER.match(line) and _EMAIL.search(line))]
+    kept = [
+        line
+        for line in lines
+        if not (_PERSON_TRAILER.match(line) or (_TRAILER.match(line) and _EMAIL.search(line)))
+    ]
     text = "\n".join(kept)
     if len(kept) != len(lines):
         text = text.rstrip()

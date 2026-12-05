@@ -13,7 +13,7 @@ A caller sees people's identity only when signed in with a project role (viewer,
 
 - **Emails, names, and user IDs** read `null`. Field names stay present.
 - **Lists of people** (`top_editors`, contributors, change-feed `authors`, members) read `[]`. Counts that identify nobody (`total_events`, `daily_counts`, member `total`, `editor_count`, review and comment counts) stay.
-- **Commit messages** lose every trailer line that carries an email address (`Co-authored-by: Name <a@b>`, `Signed-off-by:`, `Reviewed-by:`), and any other email address in the message reads `[email hidden]`.
+- **Commit messages** lose every trailer line that names a person (`Co-authored-by:`, `Signed-off-by:`, `Reviewed-by:`, `Acked-by:`, `Tested-by:`, `Cc:` and the like, with or without an email address) or carries an email address, and any other email address in the message (dotted domain, or any `<user@host>` in angle brackets) reads `[email hidden]`.
 - **Work product stays verbatim:** pull request titles and descriptions, review and comment bodies, commit subjects and bodies (minus the trailers above), branch names, statuses, timestamps, and commit hashes.
 - **Filters that confirm identity** answer 403 to a redacted reader: `GET /analytics/changes?author=` and `GET /pull-requests?author_id=`.
 - **Caches** hold full rows. Redaction runs in `ontokit/services/reader_privacy.py` on the response built for one caller, after any cache read, and returns a copy; it never mutates its input.
@@ -58,10 +58,11 @@ These surfaces expose identity through content or git history. Redacting them wo
 - **Git history outside the API.** The API serves no git smart-HTTP, bundle, or archive route. A project mirrored to GitHub through the integration publishes its commits, with author names and emails, on GitHub. Commit author email defaults to a no-reply alias unless the user opted in to a verified address.
 - **Free text people wrote.** Pull request titles and descriptions, review and comment bodies, and commit subjects stay verbatim as work product. If an author typed a name or an email into them, a redacted reader sees it.
 - **Edited values on compare marks** (2026-12-04 P3): `edited_value` holds a reviewer's replacement text.
+- **Suggestion branch names.** A signed-in suggester's branch is named `suggest/<first 8 characters of the user ID>/<session>`, so branch lists, pull request `source_branch`, and revision `refs` show that prefix to every reader. It links a suggester's branches to each other and narrows who the suggester is. Dropping the prefix changes the branch-naming contract and needs its own change.
 
 ## Related surfaces outside this decision
 
-- `GET /api/v1/users/search` (signed-in callers) returns any account's `display_name` and `email` by query, for the add-member autocomplete. It is not a project page, so this change leaves it alone; restricting it to owners and admins needs a product call.
+- `GET /api/v1/users/search` (signed-in callers) returns any account's `display_name` and `email` by query, for the add-member autocomplete. It is not a project page, so this change leaves its signed-in behavior alone; restricting it to owners and admins needs a product call. It refuses signed-out callers, including the shared browse-only identity under `AUTH_MODE=disabled`, and has no per-route rate limit.
 - PR Party (`/pr-party/*`) shows GitHub logins from a separate, signed-in registry feature.
 
 ## Web-facing type changes

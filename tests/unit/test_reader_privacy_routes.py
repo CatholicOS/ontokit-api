@@ -549,6 +549,25 @@ def test_redaction_never_mutates_the_service_objects(
         ("Fix label\n\nRefs: #12\n", "Fix label\n\nRefs: #12\n"),
         ("Ask ada@example.org first", f"Ask {EMAIL_PLACEHOLDER} first"),
         ("Merge branch 'x'\n\nReviewed-by: ada@example.org", "Merge branch 'x'"),
+        # CRLF line endings and case variants.
+        (
+            "Fix label\r\n\r\nSIGNED-OFF-BY: Ada <ada@example.org>\r\n"
+            "co-authored-by: B <b@x.io>\r\n",
+            "Fix label",
+        ),
+        # A person trailer goes even without an email address.
+        ("Fix label\n\nCo-authored-by: Ada Lovelace\n", "Fix label"),
+        ("Fix label\n\nCc: Ada Lovelace\nRefs: #12", "Fix label\n\nRefs: #12"),
+        # An address with no dotted domain still counts inside angle brackets.
+        ("Fix label\n\nFrom-host: <root@buildhost>\n", "Fix label"),
+        ("Built by <root@buildhost> today", f"Built by {EMAIL_PLACEHOLDER} today"),
+        # Ordinary content stays: a colon line with no person or email, and text
+        # that only mentions a trailer word.
+        (
+            "Note: see https://example.org/a\nSigned-off-by handling is unchanged",
+            "Note: see https://example.org/a\nSigned-off-by handling is unchanged",
+        ),
+        ("Use x <y> for z", "Use x <y> for z"),
     ],
 )
 def test_commit_message_loses_email_trailers(message: str, expected: str) -> None:
