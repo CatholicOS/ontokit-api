@@ -13,14 +13,15 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from ontokit.core.api_paths import (
     ANONYMOUS_BEACON_PATH_PATTERN,
     ANONYMOUS_SAVE_PATH_PATTERN,
+    DRAFT_INTAKE_PATH_PATTERN,
 )
-from ontokit.core.limits import MAX_ANONYMOUS_REQUEST_BYTES
+from ontokit.core.limits import MAX_ANONYMOUS_REQUEST_BYTES, MAX_DRAFT_REQUEST_BYTES
 
 logger = logging.getLogger(__name__)
 
 
-class AnonymousSuggestionBodyLimitMiddleware:
-    """Reject oversized anonymous save bodies before request parsing.
+class _RequestBodyLimitMiddleware:
+    """Reject oversized request bodies before request parsing.
 
     ``Content-Length`` provides an early refusal for honest clients. The
     bounded pre-read is authoritative for chunked, missing, or spoofed lengths;
@@ -32,21 +33,17 @@ class AnonymousSuggestionBodyLimitMiddleware:
         self,
         app: ASGIApp,
         *,
-        max_body_bytes: int = MAX_ANONYMOUS_REQUEST_BYTES,
+        max_body_bytes: int,
     ) -> None:
         self.app = app
         self.max_body_bytes = max_body_bytes
 
+    # Streaming subclasses count the body in flight and never buffer it.
+    streaming = False
+
     @staticmethod
     def _is_limited_request(scope: Scope) -> bool:
-        if scope["type"] != "http":
-            return False
-        method = scope.get("method", "")
-        path = scope.get("path", "")
-        return bool(
-            (method == "PUT" and ANONYMOUS_SAVE_PATH_PATTERN.fullmatch(path))
-            or (method == "POST" and ANONYMOUS_BEACON_PATH_PATTERN.fullmatch(path))
-        )
+        raise NotImplementedError
 
     @staticmethod
     def _declared_length(scope: Scope) -> int | None:
@@ -86,7 +83,9 @@ class AnonymousSuggestionBodyLimitMiddleware:
         if declared is not None and declared > self.max_body_bytes:
             await self._respond(scope, receive, send, 413, "Request body too large")
             return
-
+        if self.streaming:
+            await self._stream(scope, receive, send)
+            return
         body = bytearray()
         total = 0
         disconnected = False
@@ -123,6 +122,77 @@ class AnonymousSuggestionBodyLimitMiddleware:
             return {"type": "http.request", "body": b"", "more_body": False}
 
         await self.app(scope, replay, send)
+
+    async def _stream(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Count the body as the application reads it; hold no copy in memory.
+
+        Past the limit the application sees a disconnect, its own response is
+        dropped, and the client gets 413.
+        """
+        total = 0
+        exceeded = False
+        started = False
+
+        async def counted() -> Message:
+            nonlocal total, exceeded
+            if exceeded:
+                return {"type": "http.disconnect"}
+            message = await receive()
+            if message["type"] == "http.request":
+                total += len(message.get("body", b""))
+                if total > self.max_body_bytes:
+                    exceeded = True
+                    return {"type": "http.disconnect"}
+            return message
+
+        async def guarded(message: Message) -> None:
+            nonlocal started
+            if exceeded and not started:
+                return
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, counted, guarded)
+        except Exception:
+            if not exceeded or started:
+                raise
+        if exceeded and not started:
+            await self._respond(scope, receive, send, 413, "Request body too large")
+
+
+class AnonymousSuggestionBodyLimitMiddleware(_RequestBodyLimitMiddleware):
+    def __init__(self, app: ASGIApp, *, max_body_bytes: int = MAX_ANONYMOUS_REQUEST_BYTES) -> None:
+        super().__init__(app, max_body_bytes=max_body_bytes)
+
+    @staticmethod
+    def _is_limited_request(scope: Scope) -> bool:
+        if scope["type"] != "http":
+            return False
+        method = scope.get("method", "")
+        path = scope.get("path", "")
+        return bool(
+            (method == "PUT" and ANONYMOUS_SAVE_PATH_PATTERN.fullmatch(path))
+            or (method == "POST" and ANONYMOUS_BEACON_PATH_PATTERN.fullmatch(path))
+        )
+
+
+class DraftIntakeBodyLimitMiddleware(_RequestBodyLimitMiddleware):
+    # The draft route authenticates only after the body arrives, so an
+    # unauthenticated caller must not be able to make the process hold it.
+    streaming = True
+
+    def __init__(self, app: ASGIApp, *, max_body_bytes: int = MAX_DRAFT_REQUEST_BYTES) -> None:
+        super().__init__(app, max_body_bytes=max_body_bytes)
+
+    @staticmethod
+    def _is_limited_request(scope: Scope) -> bool:
+        return (
+            scope["type"] == "http"
+            and scope["method"] == "POST"
+            and DRAFT_INTAKE_PATH_PATTERN.fullmatch(scope["path"]) is not None
+        )
 
 
 class RequestIDMiddleware(BaseHTTPMiddleware):

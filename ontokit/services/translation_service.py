@@ -28,6 +28,7 @@ from ontokit.models.translation import (
     hash_literal_value,
 )
 from ontokit.services.branch_lock import branch_write_lock
+from ontokit.services.change_history_reconciler import enqueue_change_history
 from ontokit.services.llm.base import LLMProvider
 from ontokit.services.llm.budget import BudgetLimits
 from ontokit.services.llm.crypto import decrypt_secret
@@ -220,7 +221,6 @@ class TranslationService:
                 ),
                 created_at=now,
             )
-            self._db.add(record)
             records[language] = record
 
         verified = {
@@ -232,18 +232,24 @@ class TranslationService:
             and result.proposed_value is not None
         }
         if not verified:
+            for record in records.values():
+                self._db.add(record)
             await self._db.commit()
             return TranslationCommitOutcome(commit=None)
-
-        # Allocate and validate every durable record before a graph annotation can reference it.
-        # A flush failure therefore leaves git untouched; a later git failure rolls the rows back.
-        await self._db.flush()
 
         discarded: list[str] = []
         committed: list[str] = []
         commit: CommitInfo | None = None
         try:
             async with branch_write_lock(self._db, self.project_id, branch):
+                # Allocate and validate every durable record before a graph annotation can
+                # reference it. A flush failure therefore leaves git untouched; a later git
+                # failure rolls the rows back. The records join the session only under the
+                # branch lock: writing them locks the project's compare ledger revision
+                # row, and every other writer takes the branch lock first.
+                for record in records.values():
+                    self._db.add(record)
+                await self._db.flush()
                 content = self._git_service.get_file_from_branch(self.project_id, branch, filename)
                 graph = Graph().parse(data=content, format="turtle")
                 subject = URIRef(entity_iri)
@@ -301,6 +307,7 @@ class TranslationService:
             records[language].state = "rejected"
         await self._db.commit()
         if commit is not None:
+            await enqueue_change_history(self.project_id, branch)
             try:
                 await self._index_enqueuer(
                     project_id=self.project_id, branch=branch, commit_hash=commit.hash

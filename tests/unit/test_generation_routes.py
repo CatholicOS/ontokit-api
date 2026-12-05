@@ -12,11 +12,18 @@ must work without any LLM configuration.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from uuid import UUID
 
+import pytest
 from fastapi.testclient import TestClient
+from starlette.types import Message, Receive, Scope, Send
 
+from ontokit.api.routes import generation
+from ontokit.core.database import engine
+from ontokit.main import app
 from ontokit.schemas.generation import (
     GeneratedSuggestion,
     GenerateSuggestionsResponse,
@@ -34,6 +41,24 @@ GENERATE_BODY = {
     "suggestion_type": "children",
     "batch_size": 3,
 }
+
+
+@pytest.fixture(autouse=True)
+def mock_model_pricing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "ontokit.api.routes.generation.get_model_pricing",
+        AsyncMock(return_value=(0.000001, 0.000002)),
+    )
+
+
+@pytest.fixture(autouse=True)
+def ledger_session(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    session = AsyncMock()
+    session.add_all = Mock()
+    session.__aenter__.return_value = session
+    factory = Mock(return_value=session)
+    monkeypatch.setattr(generation, "async_session_maker", factory)
+    return session
 
 
 def _scalar_one_or_none(value: object) -> Mock:
@@ -318,6 +343,7 @@ def test_generate_success_shape(authed_client: tuple[TestClient, AsyncMock]):
 
     assert resp.status_code == 200
     body = resp.json()
+    assert UUID(body["batch_id"]).version == 4
     assert body["input_tokens"] == 120
     assert body["output_tokens"] == 60
     assert len(body["suggestions"]) == 1
@@ -397,6 +423,189 @@ def test_generation_without_matching_active_session_is_harmless(
 
     assert response.status_code == 200
     session.commit.assert_not_awaited()
+
+
+@pytest.fixture
+def generation_pipeline(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    pipeline = AsyncMock()
+    monkeypatch.setattr(
+        "ontokit.api.routes.generation.SuggestionGenerationService",
+        Mock(return_value=Mock(generate=pipeline)),
+    )
+    monkeypatch.setattr("ontokit.api.routes.generation._get_redis", lambda: None)
+    monkeypatch.setattr(
+        "ontokit.api.routes.generation.check_budget", AsyncMock(return_value=(True, None))
+    )
+    monkeypatch.setattr("ontokit.api.routes.generation.get_provider", Mock())
+    return pipeline
+
+
+@pytest.mark.parametrize(
+    "suggestion_type", ["children", "siblings", "annotations", "parents", "edges"]
+)
+def test_generate_records_only_new_entity_suggestions(
+    authed_client: tuple[TestClient, AsyncMock],
+    generation_pipeline: AsyncMock,
+    ledger_session: AsyncMock,
+    suggestion_type: str,
+) -> None:
+    client, session = authed_client
+    _happy_path_execute(session, marker_rowcount=0)
+    generated = _generation_response()
+    proposal = generated.suggestions[0].model_copy(
+        update={"suggestion_type": suggestion_type, "prompt_template": suggestion_type}
+    )
+    blocked = proposal.model_copy(
+        update={
+            "iri": "http://example.org/ontology#other",
+            "label": "Service Contract",
+            "definition": None,
+            "duplicate_verdict": "block",
+            "validation_errors": [
+                ValidationError(field="label", code="invalid_label", message="Review the label.")
+            ],
+        }
+    )
+    generated.suggestions = [proposal, blocked]
+    generation_pipeline.return_value = generated
+    branch = "suggest/test"
+
+    response = client.post(
+        GENERATE_URL, json={**GENERATE_BODY, "suggestion_type": suggestion_type, "branch": branch}
+    )
+
+    assert response.status_code == 200
+    batch_id = UUID(response.json()["batch_id"])
+    assert batch_id.version == 4
+    session.add_all.assert_not_called()
+    session.commit.assert_not_awaited()
+    if suggestion_type not in {"children", "siblings"}:
+        ledger_session.add_all.assert_not_called()
+        ledger_session.commit.assert_not_awaited()
+        return
+
+    ledger_session.add_all.assert_called_once()
+    rows = ledger_session.add_all.call_args.args[0]
+    assert len(rows) == 2
+    for row, suggestion in zip(rows, generated.suggestions, strict=True):
+        assert row.project_id == UUID(PROJECT_ID)
+        assert row.branch == branch
+        assert row.entity_iri == suggestion.iri
+        assert row.batch_id == batch_id
+        assert row.suggestion_type == suggestion_type
+        assert row.focus_iri == GENERATE_BODY["class_iri"]
+        assert row.label == suggestion.label
+        assert row.definition == suggestion.definition
+        assert row.model == suggestion.model
+        assert row.prompt_template == suggestion.prompt_template
+        assert row.user_id == "test-user-id"
+    ledger_session.commit.assert_awaited_once()
+
+
+def test_generate_uses_a_new_batch_id_for_each_request(
+    authed_client: tuple[TestClient, AsyncMock], generation_pipeline: AsyncMock
+) -> None:
+    client, session = authed_client
+    generation_pipeline.side_effect = lambda **_kwargs: _generation_response()
+    _happy_path_execute(session)
+    first = client.post(GENERATE_URL, json=GENERATE_BODY)
+    _happy_path_execute(session)
+    second = client.post(GENERATE_URL, json=GENERATE_BODY)
+
+    assert first.status_code == second.status_code == 200
+    assert UUID(first.json()["batch_id"]) != UUID(second.json()["batch_id"])
+
+
+def test_ledger_is_durable_before_the_response_and_its_failure_keeps_the_suggestions(
+    authed_client: tuple[TestClient, AsyncMock],
+    generation_pipeline: AsyncMock,
+    ledger_session: AsyncMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An acceptance can only follow the response, so it always finds the ledger rows."""
+    _, session = authed_client
+    generated = _generation_response()
+    generation_pipeline.side_effect = lambda **_kwargs: generated
+    label = generated.suggestions[0].label
+    operations = []
+
+    async def commit() -> None:
+        operations.append("ledger")
+
+    async def fail_commit() -> None:
+        operations.append("ledger")
+        raise RuntimeError(label)
+
+    async def observe_response(scope: Scope, receive: Receive, send: Send) -> None:
+        async def record_body(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                operations.append("response")
+            await send(message)
+
+        await asyncio.wait_for(app(scope, receive, record_body), timeout=2)
+
+    client = TestClient(observe_response)
+    for ledger_commit in (commit, fail_commit):
+        operations.clear()
+        _happy_path_execute(session)
+        ledger_session.commit.side_effect = ledger_commit
+        response = client.post(GENERATE_URL, json=GENERATE_BODY)
+
+        assert response.status_code == 200
+        assert UUID(response.json()["batch_id"]).version == 4
+        assert response.json()["suggestions"][0]["label"] == label
+        assert operations == ["ledger", "response"]
+
+    session.rollback.assert_not_awaited()
+    bind = generation.async_session_maker.call_args.kwargs.get("bind", engine)
+    assert bind.sync_engine.hide_parameters
+    assert bind.pool is engine.pool
+    assert label not in caplog.text
+    assert any(
+        "ledger" in record.getMessage() and record.levelno == logging.WARNING
+        for record in caplog.records
+    )
+
+
+def test_stalled_ledger_write_does_not_hold_the_response(
+    authed_client: tuple[TestClient, AsyncMock],
+    generation_pipeline: AsyncMock,
+    ledger_session: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client, session = authed_client
+    _happy_path_execute(session)
+    generation_pipeline.return_value = _generation_response()
+
+    async def stall() -> None:
+        await asyncio.Event().wait()
+
+    ledger_session.commit.side_effect = stall
+    monkeypatch.setattr(generation, "_LEDGER_WRITE_TIMEOUT_SECONDS", 0.01, raising=False)
+
+    response = client.post(GENERATE_URL, json=GENERATE_BODY)
+
+    assert response.status_code == 200
+    assert "TimeoutError" in caplog.text
+
+
+def test_generate_transient_failure_returns_batch_id(
+    authed_client: tuple[TestClient, AsyncMock],
+    generation_pipeline: AsyncMock,
+    ledger_session: AsyncMock,
+) -> None:
+    client, session = authed_client
+    _happy_path_execute(session)
+    generation_pipeline.side_effect = TimeoutError
+
+    response = client.post(GENERATE_URL, json=GENERATE_BODY)
+
+    assert response.status_code == 200
+    assert UUID(response.json()["batch_id"]).version == 4
+    assert response.json()["suggestions"] == []
+    ledger_session.add_all.assert_not_called()
+    ledger_session.commit.assert_not_awaited()
 
 
 def test_generate_402_when_atomic_reservation_refuses_call(
@@ -569,3 +778,23 @@ def test_validate_entity_valid_when_no_errors(authed_client: tuple[TestClient, A
 
     assert resp.status_code == 200
     assert resp.json() == {"valid": True, "errors": []}
+
+
+@pytest.mark.parametrize(
+    "override",
+    [{"branch": "b" * 256}, {"branch": "main\x00"}, {"class_iri": "http://example.org#\x00"}],
+    ids=["long-branch", "nul-branch", "nul-iri"],
+)
+def test_generate_rejects_a_branch_or_focus_the_ledger_cannot_store(
+    authed_client: tuple[TestClient, AsyncMock],
+    generation_pipeline: AsyncMock,
+    ledger_session: AsyncMock,
+    override: dict[str, str],
+) -> None:
+    client, _ = authed_client
+
+    response = client.post(GENERATE_URL, json={**GENERATE_BODY, **override})
+
+    assert response.status_code == 422
+    generation_pipeline.assert_not_awaited()
+    ledger_session.add_all.assert_not_called()

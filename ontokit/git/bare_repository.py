@@ -5,8 +5,11 @@ allowing multiple users to work on different branches simultaneously
 without the limitations of working directory-based operations.
 """
 
+import hashlib
+import re
 import shutil
 import subprocess
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,8 +17,8 @@ from typing import Any, cast
 from uuid import UUID
 
 import pygit2
-from rdflib import Graph, URIRef
-from rdflib.compare import graph_diff, to_isomorphic
+from rdflib import BNode, Graph, URIRef
+from rdflib.compare import graph_diff, to_canonical_graph
 
 from ontokit.core.config import settings
 from ontokit.core.demo_targets import (
@@ -226,6 +229,7 @@ class BareOntologyRepository:
         committer_name: str | None = None,
         committer_email: str | None = None,
         expected_head: str | None = None,
+        review_base: str | None = None,
     ) -> CommitInfo:
         """
         Write a file to a branch and create a commit.
@@ -243,6 +247,8 @@ class BareOntologyRepository:
 
             expected_head: If provided, update the branch only when it still
                 points to this exact commit.
+            review_base: For a refreshed review, take the file tree from this
+                base and retain the previous review as the first parent.
 
         Returns:
             CommitInfo with details about the created commit
@@ -267,6 +273,16 @@ class BareOntologyRepository:
         if expected_head is not None and actual_head != expected_head:
             raise BranchHeadMismatchError(branch_name, expected_head, actual_head)
 
+        parents = [parent_commit.id] if parent_commit else []
+        if review_base is not None:
+            base_commit = self._resolve_ref(review_base)
+            parent_tree = base_commit.tree
+            if parent_commit is None or (
+                parent_commit.id != base_commit.id
+                and not self.repo.descendant_of(parent_commit.id, base_commit.id)
+            ):
+                parents.append(base_commit.id)
+
         # Build new tree with the file
         tree_builder = (
             self.repo.TreeBuilder(parent_tree) if parent_tree else self.repo.TreeBuilder()
@@ -289,8 +305,6 @@ class BareOntologyRepository:
             if committer_name is not None or committer_email is not None
             else author
         )
-
-        parents = [parent_commit.id] if parent_commit else []
 
         commit_id = self.repo.create_commit(
             None if expected_head is not None else branch_ref,
@@ -619,6 +633,38 @@ class BareOntologyRepository:
         """
         commit = self._resolve_ref(ref)
         return str(commit.id)
+
+    def resolve_review_ref(self, ref: str, *, branch_only: bool = False) -> tuple[str, bool]:
+        """Resolve an explicit project branch or commit without changing repository refs."""
+        try:
+            branch = self.repo.references[f"refs/heads/{ref}"]
+        except (KeyError, ValueError, pygit2.GitError):
+            pass
+        else:
+            # libgit2 collapses repeated slashes, so "/main" would alias "main"
+            # and slip past every guard, lock, and ledger row keyed on the name.
+            if branch.name != f"refs/heads/{ref}":
+                raise ValueError(f"Cannot resolve reference: {ref}")
+            return str(branch.peel(pygit2.Commit).id), True
+
+        if not branch_only:
+            if ref == "HEAD":
+                try:
+                    return str(self.repo.head.peel(pygit2.Commit).id), False
+                except (KeyError, ValueError, pygit2.GitError):
+                    default_sha, _ = self.resolve_review_ref(
+                        self.get_default_branch(), branch_only=True
+                    )
+                    return default_sha, False
+            if re.fullmatch(r"[0-9a-fA-F]{7,40}", ref):
+                try:
+                    obj = self.repo.get(ref)
+                    if isinstance(obj, pygit2.Commit):
+                        return str(obj.id), False
+                except (KeyError, ValueError, pygit2.GitError):
+                    pass
+
+        raise ValueError(f"Cannot resolve {'branch' if branch_only else 'reference'}: {ref}")
 
     def restore_branch_head(
         self,
@@ -1061,6 +1107,7 @@ class BareGitRepositoryService:
         committer_name: str | None = None,
         committer_email: str | None = None,
         expected_head: str | None = None,
+        review_base: str | None = None,
     ) -> CommitInfo:
         """
         Commit changes to a branch.
@@ -1074,6 +1121,7 @@ class BareGitRepositoryService:
             author_email: Author's email address
             branch_name: Branch to commit to (defaults to active/default branch)
             expected_head: Optional full commit hash required at the atomic ref update.
+            review_base: Optional pinned base tree to use when refreshing a review.
 
         Returns:
             CommitInfo for the new commit
@@ -1093,6 +1141,7 @@ class BareGitRepositoryService:
             committer_name=committer_name,
             committer_email=committer_email,
             expected_head=expected_head,
+            review_base=review_base,
         )
 
     def get_history(
@@ -1435,10 +1484,121 @@ def _find_ontology_iri(graph: Graph) -> str | None:
     """Find the ontology IRI (subject of rdf:type owl:Ontology) for @base."""
     from rdflib.namespace import OWL, RDF
 
-    for subject in graph.subjects(RDF.type, OWL.Ontology):
-        if isinstance(subject, URIRef):
-            return str(subject)
-    return None
+    return min(
+        (
+            str(subject)
+            for subject in graph.subjects(RDF.type, OWL.Ontology)
+            if isinstance(subject, URIRef)
+        ),
+        default=None,
+    )
+
+
+def _blank_labels_visible(graph: Graph) -> bool:
+    """Return True when Turtle output would print a blank-node label.
+
+    The Turtle serializer writes a blank node inline, as ``[ ... ]``, when at
+    most one triple refers to it and it is not on a reference cycle. Such
+    output is independent of the parser's blank-node identifiers, so only
+    shared or cyclic blank nodes need canonical labels.
+    """
+    references: dict[BNode, int] = {}
+    subjects: set[BNode] = set()
+    children: dict[BNode, list[BNode]] = {}
+    anchors: list[BNode] = []
+    for s, _, o in graph:
+        if isinstance(s, BNode):
+            subjects.add(s)
+        if isinstance(o, BNode):
+            count = references.get(o, 0) + 1
+            if count > 1:
+                return True
+            references[o] = count
+            if isinstance(s, BNode):
+                children.setdefault(s, []).append(o)
+            else:
+                anchors.append(o)
+    # Every node has at most one referrer here, so the blank nodes form trees
+    # rooted at named subjects or unreferenced blank subjects, plus any cycles.
+    anchors.extend(node for node in subjects if node not in references)
+    reached: set[BNode] = set()
+    while anchors:
+        node = anchors.pop()
+        if node not in reached:
+            reached.add(node)
+            anchors.extend(children.get(node, ()))
+    return len(reached) < len(subjects | references.keys())
+
+
+def _relabel_blank_trees(graph: Graph) -> Graph:
+    """Give tree-shaped blank nodes labels derived from content and position.
+
+    Turtle writes these nodes inline but orders sibling nodes by label, so the
+    labels must not depend on the parser. Each node's label hashes its referrer,
+    predicate, and subtree content; interchangeable siblings take an index,
+    and swapping them yields an isomorphic, byte-identical result. Runs in
+    linear time; callers use it only when ``_blank_labels_visible`` is False.
+    """
+    content: dict[BNode, str] = {}
+    outgoing: dict[BNode, list[tuple[Any, Any]]] = {}
+    roots: list[tuple[str, str, BNode]] = []
+    for s, p, o in graph:
+        if isinstance(s, BNode):
+            outgoing.setdefault(s, []).append((p, o))
+        if isinstance(o, BNode) and not isinstance(s, BNode):
+            roots.append((str(s), str(p), o))
+    referenced = {o for _, _, o in graph if isinstance(o, BNode)}
+    roots.extend(("", "", node) for node in outgoing if node not in referenced)
+
+    def digest(*parts: str) -> str:
+        return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()
+
+    # Bottom-up content hashes, iteratively: the blank nodes form trees.
+    stack: list[BNode] = [node for _, _, node in roots]
+    while stack:
+        node = stack[-1]
+        pending = [
+            o for _, o in outgoing.get(node, ()) if isinstance(o, BNode) and o not in content
+        ]
+        if pending:
+            stack.extend(pending)
+            continue
+        stack.pop()
+        if node not in content:
+            lines = sorted(
+                f"{p.n3()} {content[o] if isinstance(o, BNode) else o.n3()}"
+                for p, o in outgoing.get(node, ())
+            )
+            content[node] = digest(*lines)
+
+    labels: dict[BNode, BNode] = {}
+    seen: dict[str, int] = {}
+    queue = deque(sorted(roots, key=lambda r: (r[0], r[1], content[r[2]])))
+    while queue:
+        parent, predicate, node = queue.popleft()
+        key = digest(parent, predicate, content[node])
+        index = seen.get(key, 0)
+        seen[key] = index + 1
+        label = BNode("b" + digest(key, str(index))[:32])
+        labels[node] = label
+        children = sorted((str(p), o) for p, o in outgoing.get(node, ()) if isinstance(o, BNode))
+        queue.extend(
+            sorted(
+                ((str(label), pred, child) for pred, child in children),
+                key=lambda r: (r[1], content[r[2]]),
+            )
+        )
+
+    relabeled = Graph()
+    for s, p, o in graph:
+        relabeled.add(
+            (
+                labels.get(s, s) if isinstance(s, BNode) else s,
+                p,
+                labels.get(o, o) if isinstance(o, BNode) else o,
+            )
+        )
+    return relabeled
 
 
 def serialize_deterministic(graph: Graph) -> str:
@@ -1448,8 +1608,21 @@ def serialize_deterministic(graph: Graph) -> str:
     This ensures consistent diffs in version control.
     """
     base = _find_ontology_iri(graph)
-    iso_graph = to_isomorphic(graph)
-    return iso_graph.serialize(format="turtle", base=base)
+    # Canonical labeling costs roughly cubic time in the graph size, so pay for it
+    # only when the Turtle output would show a blank-node label.
+    source: Graph
+    if _blank_labels_visible(graph):
+        source = to_canonical_graph(graph)
+    else:
+        source = _relabel_blank_trees(graph)
+
+    ordered = Graph()
+    for prefix, namespace in sorted(graph.namespaces()):
+        ordered.bind(prefix, namespace, override=True)
+    # RDFLib allocates generated prefixes in the order it visits predicates.
+    for triple in sorted(source, key=lambda t: (str(t[0]), str(t[1]), t[2].n3())):
+        ordered.add(triple)
+    return ordered.serialize(format="turtle", base=base)
 
 
 def semantic_diff(old_graph: Graph, new_graph: Graph) -> dict[str, Any]:

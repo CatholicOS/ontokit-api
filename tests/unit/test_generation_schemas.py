@@ -6,6 +6,8 @@ and validation guardrails (VALID-01..06, GEN-05..09).
 
 from __future__ import annotations
 
+from uuid import UUID
+
 import pytest
 from pydantic import ValidationError as PydanticValidationError
 
@@ -229,13 +231,14 @@ def test_generate_request_batch_size_bounds():
 
 
 def test_generate_response_structure():
-    """GenerateSuggestionsResponse has suggestions list and token counts."""
+    """GenerateSuggestionsResponse has a batch ID, suggestions, and token counts."""
     resp = GenerateSuggestionsResponse(
         suggestions=[],
         input_tokens=150,
         output_tokens=300,
         context_tokens_estimate=2500,
     )
+    assert UUID(resp.model_dump()["batch_id"]).version == 4
     assert resp.suggestions == []
     assert resp.input_tokens == 150
     assert resp.output_tokens == 300
@@ -317,3 +320,29 @@ def test_controlled_relationship_types_contains_all_tiers():
     assert "restricts" in CONTROLLED_RELATIONSHIP_TYPES
     assert "exemplifies" in CONTROLLED_RELATIONSHIP_TYPES
     assert "hasSource" in CONTROLLED_RELATIONSHIP_TYPES
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("branch", "b" * 256),
+        ("branch", "main\x00"),
+        ("class_iri", "http://example.org#" + "x" * 2000),
+        ("class_iri", "http://example.org#X\x00"),
+    ],
+    ids=["long-branch", "nul-branch", "long-iri", "nul-iri"],
+)
+def test_generate_request_rejects_values_the_ledger_cannot_store(field: str, value: str):
+    """Branch and focus IRI fit the ledger columns and carry no NUL."""
+    body = {"class_iri": "http://example.org#X", "suggestion_type": "children", field: value}
+    with pytest.raises(PydanticValidationError):
+        GenerateSuggestionsRequest(**body)
+
+
+def test_generate_request_accepts_values_at_the_ledger_limits():
+    req = GenerateSuggestionsRequest(
+        class_iri="http://example.org#" + "x" * (2000 - len("http://example.org#")),
+        branch="b" * 255,
+        suggestion_type="children",
+    )
+    assert len(req.class_iri) == 2000 and len(req.branch) == 255

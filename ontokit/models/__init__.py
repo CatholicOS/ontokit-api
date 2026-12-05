@@ -1,7 +1,10 @@
 """SQLAlchemy database models."""
 
+from ontokit.models.ai_proposed_statement import AIProposedStatement
 from ontokit.models.branch_metadata import BranchMetadata
 from ontokit.models.change_event import ChangeEventType, EntityChangeEvent
+from ontokit.models.change_history_watermark import ChangeHistoryWatermark
+from ontokit.models.compare_decision import CompareDecision
 from ontokit.models.demo_generation import DemoGeneration, DemoGenerationStatus
 from ontokit.models.distinct_entity_decision import DistinctEntityDecision
 from ontokit.models.duplicate_rejection import DuplicateRejection
@@ -15,6 +18,7 @@ from ontokit.models.lint import (
 )
 from ontokit.models.lint_config import ProjectLintConfig
 from ontokit.models.llm_config import LLMAuditLog, ProjectLLMConfig
+from ontokit.models.llm_generated_entity import LLMGeneratedEntity
 from ontokit.models.normalization import NormalizationRun
 from ontokit.models.notification import Notification
 from ontokit.models.ontology_index import (
@@ -55,8 +59,12 @@ from ontokit.models.user_github_token import UserGitHubToken
 __all__ = [
     "BranchMetadata",
     "LLMAuditLog",
+    "AIProposedStatement",
+    "CompareDecision",
+    "LLMGeneratedEntity",
     "ProjectLLMConfig",
     "ChangeEventType",
+    "ChangeHistoryWatermark",
     "DistinctEntityDecision",
     "DemoGeneration",
     "DemoGenerationStatus",

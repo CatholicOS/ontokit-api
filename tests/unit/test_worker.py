@@ -9,6 +9,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
+from sqlalchemy import TextClause
 from sqlalchemy.exc import SQLAlchemyError
 
 from ontokit.core.constants import (
@@ -1162,8 +1163,12 @@ class TestSyncGithubProjects:
             result = await sync_github_projects(mock_ctx)
 
         assert result == {"total": 2, "synced": 2, "errors": 0}
-        assert mock_ctx["db"].execute.await_count == 1
-        statement = mock_ctx["db"].execute.await_args.args[0]
+        calls = mock_ctx["db"].execute.await_args_list
+        # Each sync also takes its branch write lock; that is not a target query.
+        queries = [call for call in calls if not isinstance(call.args[0], TextClause)]
+        assert len(queries) == 1
+        assert len(calls) - len(queries) == len(integrations)
+        statement = queries[0].args[0]
         loader_paths = {str(option.path) for option in statement._with_options}
         assert any("GitHubIntegration.project" in path for path in loader_paths)
         assert any("Project.demo_source_project" in path for path in loader_paths)
@@ -1864,3 +1869,154 @@ class TestRunRemoteCheckTaskAdditional:
         assert mock_config.error_message == "github api error"
         # Published: start + failed
         assert mock_ctx["redis"].publish.await_count >= 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("more", [True, False])
+async def test_history_job_continues_under_the_same_queue_id(mock_ctx, project_id, more):
+    from arq import Retry
+    from arq.worker import Function
+
+    from ontokit import worker
+
+    mock_ctx["session_factory"] = MagicMock(return_value=MagicMock())
+    branch = "trunk"
+    result = {"processed": 2, "recorded": 2, "skipped": 0, "parse_errors": 0, "more": more}
+    reconcile = AsyncMock(return_value=result)
+    with patch.object(
+        worker, "ChangeHistoryReconciler", return_value=Mock(reconcile_branch=reconcile)
+    ):
+        if more:
+            with pytest.raises(Retry):
+                await worker.reconcile_change_history_task(mock_ctx, project_id, branch)
+        else:
+            assert (
+                await worker.reconcile_change_history_task(mock_ctx, project_id, branch) == result
+            )
+
+    reconcile.assert_awaited_once_with(uuid.UUID(project_id), branch)
+    job = next(
+        job
+        for job in worker.WorkerSettings.functions
+        if isinstance(job, Function) and job.coroutine is worker.reconcile_change_history_task
+    )
+    assert job.keep_result_s == 0 and job.max_tries > 5
+
+
+def _repository_with_branches(*branches: str) -> Mock:
+    names = [f"refs/heads/{branch}" for branch in branches]
+    references = {
+        name: Mock(peel=Mock(return_value=Mock(id=f"head-of-{name.rsplit('/', 1)[1]}")))
+        for name in [*names, "refs/remotes/origin/main", "refs/tags/v1"]
+    }
+    return Mock(repo=Mock(references=references))
+
+
+@pytest.mark.asyncio
+async def test_history_and_ledger_crons_run_daily(mock_ctx, mock_db_session, mock_redis):
+    from ontokit import worker
+
+    first, second = uuid.uuid4(), uuid.uuid4()
+    session_manager = MagicMock()
+    session_manager.__aenter__.return_value = mock_db_session
+    mock_ctx["session_factory"] = MagicMock(return_value=session_manager)
+    mock_db_session.scalars.return_value = [first, second]
+    git = Mock()
+    git.get_repository.side_effect = {
+        first: _repository_with_branches("trunk", "work"),
+        second: _repository_with_branches("main", "suggest/contributor/proposal"),
+    }.__getitem__
+    purge = AsyncMock(return_value=2)
+    purge_statements = AsyncMock(return_value=3)
+    with (
+        patch.object(worker, "BareGitRepositoryService", return_value=git),
+        patch.object(worker, "AIOriginService", return_value=Mock(purge_older_than=purge)),
+        patch.object(
+            worker,
+            "StatementOriginService",
+            return_value=Mock(purge_older_than=purge_statements),
+        ),
+    ):
+        await worker.sweep_change_history(mock_ctx)
+        purged = await worker.purge_generated_entity_ledger(mock_ctx)
+
+    assert [call.args for call in mock_redis.enqueue_job.await_args_list] == [
+        ("reconcile_change_history_task", str(first), "trunk"),
+        ("reconcile_change_history_task", str(first), "work"),
+        ("reconcile_change_history_task", str(second), "main"),
+    ]
+    assert [call.kwargs["_job_id"] for call in mock_redis.enqueue_job.await_args_list] == [
+        f"change-history:{first}:trunk:head-of-trunk",
+        f"change-history:{first}:work:head-of-work",
+        f"change-history:{second}:main:head-of-main",
+    ]
+    purge.assert_awaited_once_with(365)
+    purge_statements.assert_awaited_once_with(365)
+    assert purged == 5
+    mock_db_session.commit.assert_awaited_once()
+    for coroutine in (worker.sweep_change_history, worker.purge_generated_entity_ledger):
+        (job,) = [job for job in worker.WorkerSettings.cron_jobs if job.coroutine is coroutine]
+        assert isinstance(job.hour, int) and isinstance(job.minute, int)
+        assert job.month is None and job.day is None and job.weekday is None
+
+
+@pytest.mark.asyncio
+async def test_history_sweep_skips_suggestions_and_continues_after_repository_error(
+    mock_ctx, mock_db_session, mock_redis, caplog
+):
+    import pygit2
+
+    from ontokit import worker
+
+    broken, suggestion, good = (uuid.uuid4() for _ in range(3))
+    session_manager = MagicMock()
+    session_manager.__aenter__.return_value = mock_db_session
+    mock_ctx["session_factory"] = MagicMock(return_value=session_manager)
+    mock_db_session.scalars.return_value = [broken, suggestion, good]
+    git = Mock()
+    git.repository_exists.side_effect = [pygit2.GitError("Invalid repository"), True, True]
+    git.get_repository.side_effect = {
+        suggestion: _repository_with_branches("suggest/contributor/proposal"),
+        good: _repository_with_branches("trunk"),
+    }.__getitem__
+
+    with patch.object(worker, "BareGitRepositoryService", return_value=git):
+        await worker.sweep_change_history(mock_ctx)
+
+    mock_redis.enqueue_job.assert_awaited_once()
+    assert mock_redis.enqueue_job.call_args.args == (
+        "reconcile_change_history_task",
+        str(good),
+        "trunk",
+    )
+    assert str(broken) in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_history_job_chain_stops_at_its_bound_and_leaves_the_rest_for_later(
+    mock_ctx, project_id, caplog
+):
+    import logging
+
+    from arq.worker import Function
+
+    from ontokit import worker
+
+    caplog.set_level(logging.INFO, logger=worker.logger.name)
+    mock_ctx["session_factory"] = MagicMock(return_value=MagicMock())
+    job = next(
+        job
+        for job in worker.WorkerSettings.functions
+        if isinstance(job, Function) and job.coroutine is worker.reconcile_change_history_task
+    )
+    mock_ctx["job_try"] = job.max_tries
+    result = {"processed": 50, "recorded": 50, "skipped": 0, "parse_errors": 0, "more": True}
+    reconcile = AsyncMock(return_value=result)
+    with patch.object(
+        worker, "ChangeHistoryReconciler", return_value=Mock(reconcile_branch=reconcile)
+    ):
+        # No Retry: the watermark keeps the remainder for the next landing or sweep.
+        assert await worker.reconcile_change_history_task(mock_ctx, project_id, "trunk") == result
+
+    assert job.max_tries <= 50
+    assert any("remaining" in record.getMessage() for record in caplog.records)

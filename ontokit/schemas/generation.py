@@ -17,6 +17,7 @@ Design decisions (per 13-CONTEXT.md):
 from __future__ import annotations
 
 from typing import Any, Literal
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
@@ -183,8 +184,11 @@ class GenerateSuggestionsRequest(BaseModel):
     batch_size is configurable per D-05: 1-10, default 5 (or 3-5 by type).
     """
 
-    class_iri: str
-    branch: str = "main"
+    # The generated-entity ledger stores both values. PostgreSQL text cannot
+    # hold NUL, and the lengths match its columns, so an accepted request
+    # can always record its provenance.
+    class_iri: str = Field(max_length=2000, pattern=r"^[^\x00]*$")
+    branch: str = Field(default="main", max_length=255, pattern=r"^[^\x00]*$")
     suggestion_type: SuggestionType
     batch_size: int = Field(default=5, ge=1, le=10)
 
@@ -197,6 +201,9 @@ class GenerateSuggestionsResponse(BaseModel):
     computed (some providers don't expose this before the call).
     """
 
+    batch_id: str = Field(
+        default_factory=lambda: str(uuid4()), json_schema_extra={"format": "uuid"}
+    )
     suggestions: list[GeneratedSuggestion]
     input_tokens: int
     output_tokens: int
