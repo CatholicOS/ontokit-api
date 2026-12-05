@@ -22,6 +22,7 @@ a GitHub credential, and nothing here comes back.
 
 import logging
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
@@ -42,11 +43,18 @@ from ontokit.schemas.user_settings import (
 )
 from ontokit.services.commit_identity import CommitIdentityService, noreply_alias
 from ontokit.services.github_service import GitHubService, get_github_service
+from ontokit.services.project_service import get_project_service
 from ontokit.services.user_service import UserService, get_user_service
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+# User search exposes other accounts' names and emails, so keep each answer
+# small and refuse queries too short to narrow the directory.
+SEARCH_MIN_QUERY_LENGTH = 2
+SEARCH_MAX_QUERY_LENGTH = 100
+SEARCH_MAX_RESULTS = 20
 
 
 @router.get("/me/github-token", response_model=GitHubTokenStatus)
@@ -122,17 +130,32 @@ async def list_github_repos(
 @router.get("/search", response_model=UserSearchResponse)
 async def search_users(
     user: RequiredUser,
+    db: Annotated[AsyncSession, Depends(get_db)],
     user_service: Annotated[UserService, Depends(get_user_service)],
-    q: str = Query(..., min_length=2, description="Search query for username, email, or name"),
-    limit: int = Query(default=10, ge=1, le=50),
+    project_id: Annotated[
+        UUID,
+        Query(description="Project the caller is adding a member to; the caller must manage it"),
+    ],
+    q: str = Query(
+        ...,
+        min_length=SEARCH_MIN_QUERY_LENGTH,
+        max_length=SEARCH_MAX_QUERY_LENGTH,
+        description="Search query for username, email, or name",
+    ),
+    limit: int = Query(default=10, ge=1, le=SEARCH_MAX_RESULTS),
 ) -> UserSearchResponse:
-    """Search Zitadel users by username, email, or display name.
+    """Search Zitadel users for the add-member autocomplete.
 
-    Requires authentication. Returns matching users for the add-member autocomplete.
-    The shared browse-only identity under ``AUTH_MODE=disabled`` is refused: it
-    stands for signed-out readers, who must not look up names or emails.
+    Only a caller who may add members to ``project_id`` may search: that
+    project's owner or admins, or a superadmin. Everyone else gets 403 before
+    any lookup runs, because the results carry other accounts' names and
+    emails. The shared browse-only identity under ``AUTH_MODE=disabled`` stands
+    for signed-out readers and is refused outright.
     """
     require_authenticated_identity(user)
+    await get_project_service(db).require_member_manager(
+        project_id, user, detail="Only a project owner or admin can search users"
+    )
     results, total = await user_service.search_users(query=q, limit=limit)
 
     items = [
@@ -142,7 +165,7 @@ async def search_users(
             display_name=r.get("display_name"),
             email=r.get("email"),
         )
-        for r in results
+        for r in results[:limit]
     ]
 
     return UserSearchResponse(items=items, total=total)

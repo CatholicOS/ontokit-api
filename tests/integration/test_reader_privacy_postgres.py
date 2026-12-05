@@ -363,7 +363,9 @@ async def test_superadmin_sees_and_auth_disabled_reader_does_not(
     members = await client.get(f"/api/v1/projects/{public_id}/members")
     assert members.status_code == 200, members.text
     assert members.json()["items"] == []
-    found = await client.get("/api/v1/users/search", params={"q": "edna"})
+    found = await client.get(
+        "/api/v1/users/search", params={"q": "edna", "project_id": str(public_id)}
+    )
     assert found.status_code == 403
 
 

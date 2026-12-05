@@ -4,6 +4,7 @@ Owner decisions:
 
 - **2026-12-04:** hide reviewer comments and user IDs from signed-out readers. They still see the changes and whether each was accepted or rejected.
 - **2026-12-05:** "Hide author names and emails from signed-out readers on the older public-project pages (pull requests, revision history, branches, activity, contributors)", emails first.
+- **2026-12-05:** on public projects, pull request review and comment text stays visible to readers outside the project, with the names withheld. This is intended: the text gives people and agents the context of a change. See "Work product stays verbatim" below.
 
 ## Audience
 
@@ -62,7 +63,7 @@ These surfaces expose identity through content or git history. Redacting them wo
 
 ## Related surfaces outside this decision
 
-- `GET /api/v1/users/search` (signed-in callers) returns any account's `display_name` and `email` by query, for the add-member autocomplete. It is not a project page, so this change leaves its signed-in behavior alone; restricting it to owners and admins needs a product call. It refuses signed-out callers, including the shared browse-only identity under `AUTH_MODE=disabled`, and has no per-route rate limit.
+- `GET /api/v1/users/search?project_id=<uuid>&q=<text>` returns accounts' `display_name` and `email` for the add-member autocomplete. On December 5, 2026, the owner restricted it to project administrators: the caller must own or administer `project_id` (the same rule as adding a member), or be a superadmin. Editors, suggesters, viewers, and non-members get 403 before the directory lookup runs; an unknown or hidden project gives 404, and a demo project 403. A missing `project_id` gives 422. Signed-out callers get 401, and the shared browse-only identity under `AUTH_MODE=disabled` gets 403. Queries run 2 to 100 characters, and `limit` tops out at 20 (default 10). The route has no per-route rate limit: the app's slowapi `Limiter` keeps counts in process memory and keys on the remote address, which behind the proxy is the proxy, so a real per-caller limit needs shared Redis storage and a user key, a separate change.
 - PR Party (`/pr-party/*`) shows GitHub logins from a separate, signed-in registry feature.
 
 ## Web-facing type changes

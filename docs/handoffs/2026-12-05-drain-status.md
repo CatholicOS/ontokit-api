@@ -31,6 +31,8 @@ The work session ran from 3 to 5 December 2026. `dev` and `drain/1120-diff-gener
 | 4 December 2026 | No API alias for the old graph route. |
 | 4 December 2026 | Rollout order: back up, migrate at low traffic, deploy API, then deploy web. Rollback means redeploying previous images, never a schema downgrade. |
 | 5 December 2026 | Author names and emails are also hidden from signed-out readers on older public-project pages. |
+| 5 December 2026 | User search is for project administrators only: the caller must own or administer the named project, or be a superadmin (API #103, web #106). |
+| 5 December 2026 | On public projects, pull request review and comment text stays visible to readers outside the project, with names withheld. This is intended: it gives people and agents the context of a change. |
 
 ## Behavior to know
 
@@ -70,7 +72,7 @@ Head of #99 is `62a3fc7b`.
 | --- | --- | --- |
 | Removal closure | High | Accepting a removed entity leaves that entity's other statements undecided. Needs a closure change. |
 | Bulk overwrite | Medium | The bulk decision route answers 422 to a bare `overwrite`, so a client cannot confirm a cascade overturn in bulk. The contract text says bulk accepts `overwrite` for this; align code or contract. |
-| User search | Medium | `GET /api/v1/users/search` returns names and emails to any signed-in user and has no rate limit. The slowapi limiter exists in `ontokit/main.py` but is not wired to routes. Open owner question: restrict to project administrators. |
+| User search | Resolved | On December 5, 2026, the owner chose to restrict user search to project administrators. `GET /api/v1/users/search` now requires `project_id` and answers only that project's owner or admins, or a superadmin (API #103; the web sends `project_id` from web #106). Per-route rate limiting stays open: the slowapi limiter counts in process memory and keys on the proxy address. |
 | Suggestion branch names | Medium | Names embed the first 8 characters of the user ID (`suggest/<id8>/<session>`), visible to every reader. Fixing it changes the branch-naming contract. |
 | Cache headers | Medium | Identity-varying responses send no `Cache-Control: private` or `Vary: Authorization`. |
 | Remote sync | Low | `GET /remote-sync` shows `repo_owner` to any viewer. |
@@ -84,7 +86,7 @@ Head of #99 is `62a3fc7b`.
 
 1. Fix removal closure.
 2. Let the bulk route confirm a cascade overturn.
-3. Restrict user search once the owner answers; wire the rate limiter.
+3. ~~Restrict user search once the owner answers~~ (done December 5, 2026). Give the API a shared, per-caller rate limiter (Redis storage, user key) before wiring user search to it.
 4. Add `Cache-Control: private` and `Vary: Authorization` to identity-varying responses.
 
 **Next work session, 10-11 December 2026**
