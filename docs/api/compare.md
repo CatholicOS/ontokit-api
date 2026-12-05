@@ -100,7 +100,7 @@ Every other change reads `human`. The retention job purges statement proposals o
 
 Reviewer marks key on the project, `base`, `head` (as the client names them, usually branch names), and `change_id`. They survive sessions and new commits on the head.
 
-- **`GET /compare`** includes `decision` on each item: `{decision, edited_value, comment, user_id, updated_at, state, superseded_by}`, or null. The repeatable `decision` filter also accepts `needs_renewal`, which selects live items with a stale mark or a `supersedes` field. `summary.needs_renewal` gives the count across the whole comparison. `summary.by_decision` keeps the existing accepted, rejected, pending, and undecided counts.
+- **`GET /compare`** includes `decision` on each item: `{decision, edited_value, comment, user_id, updated_at, state, superseded_by}`, or null. Signed-out and non-member readers receive `comment` and `user_id` as null; see the contract's Reader privacy section. The repeatable `decision` filter also accepts `needs_renewal`, which selects live items with a stale mark or a `supersedes` field. `summary.needs_renewal` gives the count across the whole comparison. `summary.by_decision` keeps the existing accepted, rejected, pending, and undecided counts.
 - **`PUT /compare/decisions`** takes `{base, head, base_sha, head_sha, decisions: [{change_id, decision, edited_value?, comment?}], reverse_rejections?, orphan_policy?, orphan_parent?}`, at most 500 entries.
   - `decision` is `accepted`, `rejected`, or `pending` (reset).
   - `edited_value` is replacement text for a label, definition, or annotation that is `_added` or `_changed`. It keeps the change's language and datatype and requires `accepted`.

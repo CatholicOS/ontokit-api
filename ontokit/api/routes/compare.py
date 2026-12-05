@@ -115,6 +115,11 @@ from ontokit.services.llm.prompts.compare_revise import fits_revise_prompt
 from ontokit.services.ontology import FORMAT_MAP
 from ontokit.services.project_service import get_project_service
 from ontokit.services.pull_request_service import get_pull_request_service
+from ontokit.services.review_privacy import (
+    can_see_reviewer_identity,
+    redact_compare_item,
+    redact_stored_decision,
+)
 from ontokit.services.statement_origin_service import (
     COMPARE_REPARENT_SOURCE,
     StatementOriginService,
@@ -266,6 +271,8 @@ class _Comparison:
     review_cache_key: tuple[str, ...] | None = None
     head_is_branch: bool = False
     role: str | None = None
+    # Fails closed: only `_comparison` grants it, after the project lookup.
+    reviewer_visible: bool = False
 
 
 async def _comparison(
@@ -283,6 +290,7 @@ async def _comparison(
     """Check access, resolve both refs, and return the origin-tagged items."""
     project = await get_project_service(db).get(project_id, user)
     role = project.user_role
+    reviewer_visible = can_see_reviewer_identity(project, user)
     if require_editor and role not in _EDITOR_ROLES:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Must be an editor or higher to review")
     if not project.source_file_path or not git.repository_exists(project_id):
@@ -310,6 +318,7 @@ async def _comparison(
                 page_summary=cached.page_summary,
                 hierarchy=cached.hierarchy,
                 review_cache_key=(*page_key, str(revision)),
+                reviewer_visible=reviewer_visible,
             )
 
     try:
@@ -331,7 +340,13 @@ async def _comparison(
         ) from exc
 
     if hierarchy_only:
-        return _Comparison(base_sha, head_sha, [], hierarchy=result.hierarchy)
+        return _Comparison(
+            base_sha,
+            head_sha,
+            [],
+            hierarchy=result.hierarchy,
+            reviewer_visible=reviewer_visible,
+        )
     items = await StatementOriginService(db).tag(project_id, result, head_branch=head_branch)
     if revision is not None:
         items = await decisions.apply_states(items, project_id, base, head)
@@ -353,6 +368,7 @@ async def _comparison(
             page_summary=page_summary,
             hierarchy=result.hierarchy,
             review_cache_key=(*page_key, str(revision)),
+            reviewer_visible=reviewer_visible,
         )
     return _Comparison(
         base_sha,
@@ -363,7 +379,18 @@ async def _comparison(
         hierarchy=result.hierarchy,
         head_is_branch=head_is_branch,
         role=role,
+        reviewer_visible=reviewer_visible,
     )
+
+
+def _audience_item(item: Any, comparison: _Comparison) -> CompareItem:
+    """Shape one item for this caller; the cached item itself stays unredacted."""
+    shaped = CompareItem.model_validate(item)
+    return shaped if comparison.reviewer_visible else redact_compare_item(shaped)
+
+
+def _audience_decision(comparison: _Comparison, mark: StoredDecision) -> StoredDecision:
+    return mark if comparison.reviewer_visible else redact_stored_decision(mark)
 
 
 def _value(value: Any) -> CompareValue | None:
@@ -462,7 +489,7 @@ async def compare_refs(
         head_sha=comparison.head_sha,
         summary=summary,
         total=page.total,
-        items=[CompareItem.model_validate(item) for item in page.items],
+        items=[_audience_item(item, comparison) for item in page.items],
         next_cursor=page.next_cursor,
     )
     content = response.model_dump_json().encode()
@@ -647,7 +674,7 @@ async def next_compare_change(
         (item,) = decisions.hydrate([item], marks)
     return _review_json(
         CompareNextResponse(
-            change=CompareItem.model_validate(item) if item is not None else None, path=path
+            change=_audience_item(item, comparison) if item is not None else None, path=path
         )
     )
 
@@ -1356,18 +1383,23 @@ async def list_decisions(
         base_sha=comparison.base_sha,
         head_sha=comparison.head_sha,
         items=[
-            StoredDecision(
-                change_id=mark.change_id,
-                decision=mark.decision,  # type: ignore[arg-type]
-                edited_value=_value(mark.edited_value),
-                comment=mark.comment,
-                user_id=mark.user_id,
-                updated_at=mark.updated_at.isoformat() if mark.updated_at else None,
-                base_sha=mark.base_sha,
-                head_sha=mark.head_sha,
-                state=index.state(mark.change_id, mark.dependency_fingerprint, mark.superseded_by),
-                superseded_by=mark.superseded_by,
-                orphaned=mark.change_id not in index.items and mark.superseded_by is None,
+            _audience_decision(
+                comparison,
+                StoredDecision(
+                    change_id=mark.change_id,
+                    decision=mark.decision,  # type: ignore[arg-type]
+                    edited_value=_value(mark.edited_value),
+                    comment=mark.comment,
+                    user_id=mark.user_id,
+                    updated_at=mark.updated_at.isoformat() if mark.updated_at else None,
+                    base_sha=mark.base_sha,
+                    head_sha=mark.head_sha,
+                    state=index.state(
+                        mark.change_id, mark.dependency_fingerprint, mark.superseded_by
+                    ),
+                    superseded_by=mark.superseded_by,
+                    orphaned=mark.change_id not in index.items and mark.superseded_by is None,
+                ),
             )
             for mark in marks
         ],

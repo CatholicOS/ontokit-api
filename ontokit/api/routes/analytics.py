@@ -24,6 +24,7 @@ from ontokit.schemas.analytics import (
 )
 from ontokit.services.change_event_service import ChangeEventService, InvalidChangesCursor
 from ontokit.services.project_service import get_project_service
+from ontokit.services.review_privacy import can_see_reviewer_identity, redact_changes
 
 logger = logging.getLogger(__name__)
 
@@ -37,8 +38,10 @@ _OriginFilter = Annotated[list[ChangeOrigin] | None, Query(max_length=len(Change
 _TextFilter = Annotated[list[_QueryText] | None, Query(max_length=_MAX_FILTER_VALUES)]
 
 
-async def _verify_access(project_id: UUID, db: AsyncSession, user: CurrentUser | None) -> None:
-    await get_project_service(db).get(project_id, user)
+async def _verify_access(project_id: UUID, db: AsyncSession, user: CurrentUser | None) -> bool:
+    """Check read access; return whether the caller may see author identity."""
+    project = await get_project_service(db).get(project_id, user)
+    return can_see_reviewer_identity(project, user)
 
 
 def _default_branch(project_id: UUID) -> str:
@@ -87,12 +90,20 @@ async def get_project_changes(
     limit: int = Query(default=50, ge=1, le=200),
     cursor: str | None = Query(default=None, max_length=4096),
 ) -> ProjectChangesResponse:
-    """Get the net changes to entities in the filtered window."""
-    await _verify_access(project_id, db, user)
+    """Get the net changes to entities in the filtered window.
+
+    Readers who are not project members receive no author identity: event
+    `user_id` and `user_name` are null and the author lists are empty.
+    """
+    sees_authors = await _verify_access(project_id, db, user)
+    if author and not sees_authors:
+        raise HTTPException(
+            status_code=403, detail="Filtering by author requires project membership"
+        )
     resolved_branch = await _resolve_branch(project_id, branch)
     await _begin_snapshot(db)
     try:
-        return await service.list_changes(
+        response = await service.list_changes(
             project_id,
             branch=resolved_branch,
             days=days,
@@ -105,6 +116,7 @@ async def get_project_changes(
         )
     except InvalidChangesCursor as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return response if sees_authors else redact_changes(response)
 
 
 @router.get("/{project_id}/analytics/changed-entities", response_model=ChangedEntitiesResponse)
