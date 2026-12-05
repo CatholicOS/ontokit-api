@@ -335,3 +335,137 @@ async def _read_all_private(client: httpx.AsyncClient, project_id: UUID) -> str:
         assert response.status_code == 200, (path, response.text)
         bodies.append(response.text)
     return "\n".join(bodies)
+
+
+SUPERADMIN = CurrentUser(id="rp-superadmin-subject", name="Sue Super", roles=[])
+
+
+@pytest.mark.asyncio
+async def test_superadmin_sees_and_auth_disabled_reader_does_not(
+    projects: tuple[UUID, UUID, httpx.AsyncClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    public_id, _, client = projects
+    monkeypatch.setattr("ontokit.core.config.settings.superadmin_user_ids", SUPERADMIN.id)
+
+    _as(SUPERADMIN)
+    text = await _read_all(client, public_id)
+    for token in (EDITOR.id, "Edna Editor", EDITOR_EMAIL):
+        assert token in text, f"{token!r} missing for the superadmin"
+    assert len((await client.get(f"/api/v1/projects/{public_id}/members")).json()["items"]) == 2
+
+    # AUTH_MODE=disabled: the real dependencies hand out the shared browse identity.
+    for dependency in (get_current_user_optional, get_current_user, get_current_user_with_token):
+        app.dependency_overrides.pop(dependency, None)
+    monkeypatch.setattr("ontokit.core.auth.settings.auth_mode", "disabled")
+    text = await _read_all(client, public_id)
+    for token in IDENTITY:
+        assert token not in text, f"{token!r} leaked under AUTH_MODE=disabled"
+    members = await client.get(f"/api/v1/projects/{public_id}/members")
+    assert members.status_code == 200, members.text
+    assert members.json()["items"] == []
+    found = await client.get("/api/v1/users/search", params={"q": "edna"})
+    assert found.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_deep_reply_threads_load_in_one_query_per_level(
+    projects: tuple[UUID, UUID, httpx.AsyncClient], real_db_session: AsyncSession
+) -> None:
+    """Replies nest past two levels without lazy loads, and every level is redacted."""
+    from sqlalchemy import event, select
+
+    public_id, _, client = projects
+    pr = await real_db_session.scalar(
+        select(PullRequest).where(PullRequest.project_id == public_id)
+    )
+    assert pr is not None
+    parent_id = await real_db_session.scalar(
+        select(PullRequestComment.id).where(
+            PullRequestComment.pull_request_id == pr.id,
+            PullRequestComment.body == "Reply.",
+        )
+    )
+    parent_id_root = parent_id
+    depth = 6
+    for level in range(depth):
+        reply = PullRequestComment(
+            pull_request_id=pr.id,
+            author_id=EDITOR.id,
+            author_name="Edna Editor",
+            author_email=EDITOR_EMAIL,
+            body=f"Level {level}.",
+            parent_id=parent_id,
+        )
+        real_db_session.add(reply)
+        await real_db_session.flush()
+        parent_id = reply.id
+    # Siblings at the second level: a per-row lazy load would add a query each.
+    for sibling in range(5):
+        real_db_session.add(
+            PullRequestComment(
+                pull_request_id=pr.id,
+                author_id=EDITOR.id,
+                author_name="Edna Editor",
+                author_email=EDITOR_EMAIL,
+                body=f"Sibling {sibling}.",
+                parent_id=parent_id_root,
+            )
+        )
+    await real_db_session.commit()
+    real_db_session.expunge_all()
+
+    statements: list[str] = []
+
+    def count(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        if "pull_request_comments" in statement:
+            statements.append(statement)
+
+    sync_engine = real_db_session.bind.sync_engine  # type: ignore[union-attr]
+    event.listen(sync_engine, "before_cursor_execute", count)
+    try:
+        for user, visible in ((EDITOR, True), (None, False)):
+            _as(user)
+            statements.clear()
+            response = await client.get(f"/api/v1/projects/{public_id}/pull-requests/1/comments")
+            assert response.status_code == 200, response.text
+            node = response.json()["items"][0]
+            levels = 0
+            while node["replies"]:
+                for reply in node["replies"]:
+                    assert (reply["author_id"] is not None) is visible
+                    assert (reply["author"] is not None) is visible
+                # Follow the chain; reply order within a level is not asserted.
+                node = next(
+                    r for r in node["replies"] if r["replies"] or r["body"].startswith("Level")
+                )
+                levels += 1
+            assert levels == depth + 1
+            assert node["body"] == f"Level {depth - 1}."
+            # One query for the roots, one selectin query per reply level, one
+            # empty probe below the deepest level, and the PR's comment count:
+            # linear in depth, independent of how many replies share a level.
+            assert len(statements) <= levels + 3, len(statements)
+            if not visible:
+                for token in IDENTITY:
+                    assert token not in response.text
+    finally:
+        event.remove(sync_engine, "before_cursor_execute", count)
+
+
+@pytest.mark.asyncio
+async def test_project_list_redacts_per_project_when_membership_is_mixed(
+    projects: tuple[UUID, UUID, httpx.AsyncClient], real_db_session: AsyncSession
+) -> None:
+    """One listing holds a project the caller belongs to and one it does not."""
+    public_id, private_id, client = projects
+    real_db_session.add(ProjectMember(project_id=private_id, user_id=STRANGER.id, role="viewer"))
+    await real_db_session.commit()
+    real_db_session.expunge_all()
+
+    _as(STRANGER)
+    listing = await client.get("/api/v1/projects", params={"limit": 100})
+    assert listing.status_code == 200, listing.text
+    items = {item["id"]: item for item in listing.json()["items"]}
+    assert items[str(private_id)]["owner_id"] == EDITOR.id
+    assert items[str(public_id)]["owner_id"] is None
+    assert items[str(public_id)]["owner"] is None
