@@ -183,10 +183,18 @@ def test_turtle_uses_stable_prefixes_when_input_order_changes() -> None:
 def test_apply_refuses_a_new_reference_into_a_repeated_structure() -> None:
     base = _graph(PREFIXES + ":A :p _:a, _:b . _:a :q 1 . _:b :q 1 .")
     head = _graph(PREFIXES + ":A :p _:a, _:b . _:a :q 1 . _:b :q 1 . :B :p _:a .")
-    items = compare_graphs(base, head).items
-    assert [i.change_type for i in items] == ["edge_added"]
-    with pytest.raises(ApplyError, match="more than once"):
-        apply_accepted(base, head, items)
+    # The new reference singles out one of two equal copies; compare refuses
+    # before a reviewer could accept a change that apply cannot place.
+    with pytest.raises(ValueError, match="shares a blank node"):
+        compare_graphs(base, head)
+
+
+def test_equal_siblings_are_not_paired_when_one_is_shared() -> None:
+    shared = ":A :p [ :q _:x, _:y ] . _:x :r 1 . _:y :r 1 . :C :s _:x ."
+    base = _graph(PREFIXES + shared)
+    head = _graph(PREFIXES + shared + " :B :t _:y .")
+    with pytest.raises(ValueError, match="indistinguishable blank-node descendants"):
+        apply_accepted(base, head, compare_graphs(base, head).items)
 
 
 def test_apply_copies_an_unshared_addition_beside_a_repeated_structure() -> None:

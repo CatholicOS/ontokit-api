@@ -581,3 +581,28 @@ def test_undecided_filter_includes_pending_marks(result: CompareResult) -> None:
     assert CompareFilters(decision=["pending"]).matches(
         replace(item, decision=DecisionMark("pending"))
     )
+
+
+def test_a_sharing_change_beside_repeated_blank_nodes_is_refused() -> None:
+    base = _graph(PREFIXES + "_:x :p _:s . _:y :p _:s .")
+    head = _graph(PREFIXES + "_:x :p _:s . _:y :p _:t .")
+    with pytest.raises(ValueError, match="shares a blank node"):
+        compare_graphs(base, head)
+    with pytest.raises(ValueError, match="shares a blank node"):
+        compare_graphs(head, base)
+
+
+def test_a_repeated_blank_node_with_a_second_reference_is_refused() -> None:
+    repeated = ":A :p _:a, _:b . _:a :q 1 . _:b :q 1 . "
+    base = _graph(PREFIXES + repeated + ":B :s _:a .")
+    head = _graph(PREFIXES + repeated + ':B :s [ :q 1 ] . :A rdfs:label "x" .')
+    with pytest.raises(ValueError, match="shares a blank node"):
+        compare_graphs(base, head)
+
+
+def test_a_cycle_that_shares_a_rooted_blank_node_is_refused() -> None:
+    base = _graph(PREFIXES + "_:c :q _:c ; :p _:s . _:r :q _:s .")
+    head = _graph(PREFIXES + "_:c :q _:c ; :p _:s . _:r :q _:s ; :p _:s .")
+    with pytest.raises(ValueError, match="shares a blank node"):
+        compare_graphs(base, head)
+

@@ -644,6 +644,17 @@ def _same_unrooted(base: list[_Component], head: list[_Component]) -> bool:
     return True
 
 
+def _has_shared_blank_node(graph: Graph) -> bool:
+    """Return whether more than one statement refers to the same blank node."""
+    seen: set[BNode] = set()
+    for obj in graph.objects():
+        if isinstance(obj, BNode):
+            if obj in seen:
+                return True
+            seen.add(obj)
+    return False
+
+
 def canonical_statements(
     graph: Graph,
     *,
@@ -935,6 +946,14 @@ def compare_graphs(base: Graph, head: Graph, *, max_changes: int | None = None) 
         raise ValueError("Cannot compare a change to repeated indistinguishable blank nodes")
     if (base_unrooted or head_unrooted) and not _same_unrooted(base_unrooted, head_unrooted):
         raise ValueError("Cannot compare a change to an unrooted cyclic blank-node component")
+    # Counts and renderings cannot tell which copy a second reference points at,
+    # so a shared blank node beside either structure could change unseen.
+    if (base_duplicates or head_duplicates or base_unrooted or head_unrooted) and (
+        _has_shared_blank_node(base) or _has_shared_blank_node(head)
+    ):
+        raise ValueError(
+            "Cannot compare repeated or cyclic blank nodes in a graph that shares a blank node"
+        )
     retained_roots = [
         (base_root, head_blank_roots[statement])
         for statement, base_root in base_blank_roots.items()
@@ -1462,6 +1481,7 @@ def _match_blank_nodes(
     mapped: dict[BNode, BNode] = {}
     inverse: dict[BNode, BNode] = {}
     base_canon, head_canon = _Canonicalizer(base), _Canonicalizer(head)
+    shared: bool | None = None
     while pending:
         old, new = pending.pop()
         if mapped.get(new) == old:
@@ -1477,7 +1497,7 @@ def _match_blank_nodes(
             if len(old_children) != len(new_children):
                 raise ApplyError("An unchanged blank-node anchor has different descendants")
             if len(old_children) > 1:
-                # Siblings with equal renderings are interchangeable: pair them in order.
+                # Pair siblings by rendering; equal renderings pair in order.
                 old_by_text: dict[str, list[BNode]] = defaultdict(list)
                 new_by_text: dict[str, list[BNode]] = defaultdict(list)
                 for node in old_children:
@@ -1488,6 +1508,13 @@ def _match_blank_nodes(
                     t: len(n) for t, n in new_by_text.items()
                 }:
                     raise ApplyError("An unchanged blank-node anchor has different descendants")
+                if any(len(nodes) > 1 for nodes in old_by_text.values()):
+                    # Equal siblings are interchangeable only while no second
+                    # reference singles one of them, or a descendant, out.
+                    if shared is None:
+                        shared = _has_shared_blank_node(base) or _has_shared_blank_node(head)
+                    if shared:
+                        raise ApplyError("Cannot match indistinguishable blank-node descendants")
                 for text, olds in old_by_text.items():
                     pending.extend(zip(olds, new_by_text[text], strict=True))
             else:
