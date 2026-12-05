@@ -1416,7 +1416,7 @@ class PullRequestService:
         # Get top-level comments only (not replies)
         result = await self.db.execute(
             select(PullRequestComment)
-            .options(selectinload(PullRequestComment.replies))
+            .options(selectinload(PullRequestComment.replies, recursion_depth=-1))
             .where(
                 PullRequestComment.pull_request_id == pr.id,
                 PullRequestComment.parent_id.is_(None),
@@ -1442,7 +1442,7 @@ class PullRequestService:
 
         result = await self.db.execute(
             select(PullRequestComment)
-            .options(selectinload(PullRequestComment.replies))
+            .options(selectinload(PullRequestComment.replies, recursion_depth=-1))
             .where(
                 PullRequestComment.id == comment_id,
                 PullRequestComment.pull_request_id == pr.id,

@@ -83,6 +83,15 @@ from ontokit.services.indexed_ontology import IndexedOntologyService
 from ontokit.services.ontology import OntologyService, get_ontology_service
 from ontokit.services.ontology_index import OntologyIndexService
 from ontokit.services.project_service import ProjectService, get_project_service
+from ontokit.services.reader_privacy import (
+    SeesIdentity,
+    can_see_identity,
+    redact_branches,
+    redact_members,
+    redact_project,
+    redact_project_list,
+    redact_revisions,
+)
 from ontokit.services.sitemap_notifier import notify_sitemap_add, notify_sitemap_remove
 from ontokit.services.storage import StorageError, StorageService, get_storage_service
 
@@ -170,8 +179,10 @@ async def list_projects(
     - filter=private: Private projects where user is a member
     - filter=mine: All projects where user is a member (public + private)
     - filter=null: All accessible (public + user's private projects)
+
+    Projects the caller is not a member of carry `owner_id` and `owner` as null.
     """
-    return await service.list_accessible(
+    projects = await service.list_accessible(
         user,
         skip=skip,
         limit=limit,
@@ -180,6 +191,7 @@ async def list_projects(
         is_demo=is_demo,
         demo_source_project_id=demo_source_project_id,
     )
+    return redact_project_list(projects, user)
 
 
 @router.post("", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
@@ -420,8 +432,10 @@ async def get_project(
 
     Returns 403 if the project is private and user doesn't have access.
     Returns a non-cacheable 410 with the replacement ID for a retired demo.
+    Readers who are not project members receive `owner_id` and `owner` as null.
     """
-    return await service.get(project_id, user, resolve_retired_demo=True)
+    project = await service.get(project_id, user, resolve_retired_demo=True)
+    return project if can_see_identity(project, user) else redact_project(project)
 
 
 @router.patch("/{project_id}", response_model=ProjectResponse)
@@ -491,14 +505,17 @@ async def list_members(
     project_id: UUID,
     service: Annotated[ProjectService, Depends(get_service)],
     user_with_token: RequiredUserWithToken,
+    sees_identity: SeesIdentity,
 ) -> MemberListResponse:
     """
     List members of a project.
 
-    Only members can see the member list.
+    Only members and superadmins see who the members are. A signed-in
+    non-member of a public project receives `items` empty and `total` kept.
     """
     user, access_token = user_with_token
-    return await service.list_members(project_id, user, access_token)
+    members = await service.list_members(project_id, user, access_token)
+    return members if sees_identity else redact_members(members)
 
 
 @router.post(
@@ -870,10 +887,13 @@ async def get_revision_history(
     Get the revision history for a project.
 
     Returns a list of commits showing changes to the ontology over time.
-    Each commit includes the author, timestamp, and commit message.
+    Each commit includes the author, timestamp, and commit message. Readers
+    who are not project members receive `author_name` and `author_email` as
+    null, and messages without email-bearing trailers.
     """
     # Check project access
-    await service.get(project_id, user)
+    project = await service.get(project_id, user)
+    sees_identity = can_see_identity(project, user)
 
     # Check if repository exists
     if not git.repository_exists(project_id):
@@ -896,7 +916,7 @@ async def get_revision_history(
     except Exception:
         logger.debug("Failed to list branches for refs map", exc_info=True)
 
-    return RevisionHistoryResponse(
+    history = RevisionHistoryResponse(
         project_id=project_id,
         commits=[
             RevisionCommit(
@@ -915,6 +935,7 @@ async def get_revision_history(
         total=len(commits),
         refs=refs,
     )
+    return history if sees_identity else redact_revisions(history)
 
 
 @router.get("/{project_id}/revisions/file", response_model=RevisionFileResponse)
@@ -1034,6 +1055,9 @@ async def list_branches(
     Returns a list of branches with their metadata including commits ahead/behind.
     Includes the user's preferred branch if authenticated.
     Permission fields control delete button visibility/state in the UI.
+    Readers who are not project members receive `created_by_id` and
+    `created_by_name` as null, and last-commit messages without
+    email-bearing trailers.
     """
     # Check project access — save role info for permission computation
     project = await service.get(project_id, user)
@@ -1117,7 +1141,7 @@ async def list_branches(
             )
         )
 
-    return BranchListResponse(
+    listing = BranchListResponse(
         items=items,
         current_branch=git.get_default_branch(project_id),
         default_branch=git.get_default_branch(project_id),
@@ -1126,6 +1150,7 @@ async def list_branches(
         last_sync_at=last_sync_at,
         sync_status=sync_status,
     )
+    return listing if can_see_identity(project, user) else redact_branches(listing)
 
 
 @router.put(

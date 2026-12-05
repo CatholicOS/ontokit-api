@@ -29,8 +29,8 @@ from ontokit.schemas.analytics import (
 )
 from ontokit.schemas.compare import CompareDecisionMark, CompareEntity, CompareItem, StoredDecision
 from ontokit.services.compare_service import compare_cache
-from ontokit.services.review_privacy import (
-    can_see_reviewer_identity,
+from ontokit.services.reader_privacy import (
+    can_see_identity,
     redact_changes,
     redact_compare_item,
     redact_stored_decision,
@@ -119,13 +119,13 @@ def test_seam_redacts_stored_decisions() -> None:
     ],
 )
 def test_audience_rule(user: CurrentUser | None, role: str | None, expected: bool) -> None:
-    assert can_see_reviewer_identity(MagicMock(user_role=role), user) is expected
+    assert can_see_identity(MagicMock(user_role=role), user) is expected
 
 
 def test_superadmin_sees_identity() -> None:
     with patch("ontokit.core.auth.settings") as settings:
         settings.superadmin_ids = [ROOT.id]
-        assert can_see_reviewer_identity(MagicMock(user_role=None), ROOT) is True
+        assert can_see_identity(MagicMock(user_role=None), ROOT) is True
 
 
 def _changes() -> ProjectChangesResponse:

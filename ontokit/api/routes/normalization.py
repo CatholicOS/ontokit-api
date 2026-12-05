@@ -16,6 +16,7 @@ from ontokit.core.database import get_db
 from ontokit.schemas.project import NormalizationReportResponse
 from ontokit.services.normalization_service import NormalizationService, get_normalization_service
 from ontokit.services.project_service import ProjectService, get_project_service
+from ontokit.services.reader_privacy import can_see_identity, redact_triggered_by
 from ontokit.services.storage import StorageService, get_storage_service
 
 router = APIRouter()
@@ -401,10 +402,12 @@ async def get_normalization_history(
     """
     Get the normalization run history for a project.
 
-    Returns a list of past normalization runs with their reports.
+    Returns a list of past normalization runs with their reports. Readers who
+    are not project members receive `triggered_by` as null.
     """
     # Check access
-    await project_service.get(project_id, user)
+    project = await project_service.get(project_id, user)
+    sees_identity = can_see_identity(project, user)
 
     runs = await norm_service.get_normalization_history(
         project_id, limit=limit, include_dry_runs=include_dry_runs
@@ -426,6 +429,8 @@ async def get_normalization_history(
             )
         )
 
+    if not sees_identity:
+        items = [redact_triggered_by(item) for item in items]
     return NormalizationHistoryResponse(items=items, total=len(items))
 
 
@@ -440,9 +445,12 @@ async def get_normalization_run(
     norm_service: Annotated[NormalizationService, Depends(get_norm_service)],
     user: OptionalUser,
 ) -> NormalizationRunResponse:
-    """Get details of a specific normalization run."""
+    """Get details of a specific normalization run.
+
+    Readers who are not project members receive `triggered_by` as null.
+    """
     # Check access
-    await project_service.get(project_id, user)
+    project = await project_service.get(project_id, user)
 
     run = await norm_service.get_normalization_run(project_id, run_id)
     if not run:
@@ -453,7 +461,7 @@ async def get_normalization_run(
 
     report_data = json.loads(run.report_json)
 
-    return NormalizationRunResponse(
+    response = NormalizationRunResponse(
         id=str(run.id),
         project_id=str(run.project_id),
         created_at=run.created_at,
@@ -463,3 +471,4 @@ async def get_normalization_run(
         is_dry_run=run.is_dry_run,
         commit_hash=run.commit_hash,
     )
+    return response if can_see_identity(project, user) else redact_triggered_by(response)

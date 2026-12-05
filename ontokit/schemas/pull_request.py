@@ -54,7 +54,7 @@ class PRResponse(PRBase):
     source_branch: str
     target_branch: str
     status: PRStatusType
-    author_id: str
+    author_id: str | None = Field(description="Null for readers who are not project members.")
     author: PRUser | None = None
     github_pr_number: int | None = None
     github_pr_url: str | None = None
@@ -120,7 +120,7 @@ class ReviewResponse(BaseModel):
 
     id: UUID
     pull_request_id: UUID
-    reviewer_id: str
+    reviewer_id: str | None = Field(description="Null for readers who are not project members.")
     reviewer: PRUser | None = None
     status: ReviewStatusType
     body: str | None = None
@@ -163,7 +163,7 @@ class CommentResponse(CommentBase):
 
     id: UUID
     pull_request_id: UUID
-    author_id: str
+    author_id: str | None = Field(description="Null for readers who are not project members.")
     author: PRUser | None = None
     parent_id: UUID | None = None
     github_comment_id: int | None = None
@@ -344,8 +344,8 @@ class PRCommit(BaseModel):
     hash: str
     short_hash: str
     message: str
-    author_name: str
-    author_email: str
+    author_name: str | None = Field(description="Null for readers who are not project members.")
+    author_email: str | None = Field(description="Null for readers who are not project members.")
     timestamp: datetime
 
 

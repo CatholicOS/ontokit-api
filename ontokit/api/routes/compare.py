@@ -115,8 +115,8 @@ from ontokit.services.llm.prompts.compare_revise import fits_revise_prompt
 from ontokit.services.ontology import FORMAT_MAP
 from ontokit.services.project_service import get_project_service
 from ontokit.services.pull_request_service import get_pull_request_service
-from ontokit.services.review_privacy import (
-    can_see_reviewer_identity,
+from ontokit.services.reader_privacy import (
+    can_see_identity,
     redact_compare_item,
     redact_stored_decision,
 )
@@ -290,7 +290,7 @@ async def _comparison(
     """Check access, resolve both refs, and return the origin-tagged items."""
     project = await get_project_service(db).get(project_id, user)
     role = project.user_role
-    reviewer_visible = can_see_reviewer_identity(project, user)
+    reviewer_visible = can_see_identity(project, user)
     if require_editor and role not in _EDITOR_ROLES:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Must be an editor or higher to review")
     if not project.source_file_path or not git.repository_exists(project_id):
