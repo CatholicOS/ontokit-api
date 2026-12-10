@@ -64,7 +64,7 @@ class TranslationCoverageService:
 
     async def branch_graph(self, project_id: UUID, branch: str) -> Graph:
         """Return the currently requested branch graph for provenance-sensitive selection."""
-        return (await self._load(project_id, branch))[3]
+        return await self._load_branch_graph(project_id, branch)
 
     async def missing_literals(
         self, project_id: UUID, branch: str, language: str | None = None
@@ -149,7 +149,11 @@ class TranslationCoverageService:
             select(TranslationRecord).where(TranslationRecord.project_id == project_id)
         )
         records = list(record_result.scalars().all())
-        graph = await self._load_branch_graph(project_id, branch)
+        # Only verified records consult graph provenance during classification.
+        if any(record.state == "verified" for record in records):
+            graph = await self._load_branch_graph(project_id, branch)
+        else:
+            graph = Graph()
         return languages, labels, records, graph
 
     async def _load_entity(

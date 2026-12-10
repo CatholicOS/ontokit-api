@@ -276,23 +276,15 @@ async def test_era_scope_excludes_native_confirmed_records() -> None:
     result = Mock()
     result.scalars.return_value.all.return_value = [machine, native]
     db.execute.return_value = result
+    graph = Graph().parse(
+        data=f'@prefix skos: <{SKOS}> . <{machine.entity_iri}> skos:prefLabel "Cat"@en .',
+        format="turtle",
+    )
     with patch.object(
         TranslationCoverageService,
-        "_load",
-        AsyncMock(
-            return_value=(
-                ["fr"],
-                [],
-                [],
-                Graph().parse(
-                    data=(
-                        f'@prefix skos: <{SKOS}> . <{machine.entity_iri}> skos:prefLabel "Cat"@en .'
-                    ),
-                    format="turtle",
-                ),
-            )
-        ),
-    ):
+        "branch_graph",
+        AsyncMock(return_value=graph),
+    ) as branch_graph:
         selected = await select_backfill_literals(
             db,
             Mock(),
@@ -302,4 +294,5 @@ async def test_era_scope_excludes_native_confirmed_records() -> None:
             never_confirmed=True,
         )
 
+    branch_graph.assert_awaited_once_with(PROJECT_ID, "main")
     assert [literal.entity_iri for literal in selected] == [machine.entity_iri]
