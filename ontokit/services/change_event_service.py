@@ -1,5 +1,6 @@
 """Change event service — track entity modifications from graph diffs."""
 
+import json
 import logging
 import re
 from base64 import b64decode, urlsafe_b64encode
@@ -7,6 +8,7 @@ from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from itertools import chain
 from typing import Any, Literal, cast
 from uuid import UUID
@@ -77,10 +79,11 @@ _Triple = tuple[Node, Node, Node]
 _MARKER_LIMIT = 5000
 _ITEM_EVENT_LIMIT = 20
 _EVENT_INSERT_BATCH_SIZE = 1000
+_BOUND_CURSOR_PREFIX = "v1|"
 
 
 class InvalidChangesCursor(ValueError):
-    """A project changes cursor could not be decoded."""
+    """A project changes cursor is invalid for the requested feed."""
 
 
 @dataclass
@@ -276,20 +279,51 @@ def _clamp_occurrence_time(value: datetime) -> datetime:
     return min(value.astimezone(UTC), datetime.now(UTC))
 
 
-def _write_cursor(until: datetime, last_changed_at: datetime, snapshot: _Snapshot, iri: str) -> str:
-    key = f"{_utc_iso(until)}|{_utc_iso(last_changed_at)}|{snapshot.to_cursor()}|{iri}"
+def _query_fingerprint(
+    project_id: UUID,
+    branch: str,
+    days: int,
+    until: datetime,
+    *,
+    origin: Sequence[str] | None,
+    author: Sequence[str] | None,
+    entity_type: Sequence[str] | None,
+    event_type: Sequence[str] | None,
+) -> str:
+    # SQL membership ignores filter order and duplicates. Empty lists omit the filter.
+    filters = [sorted(set(values or ())) for values in (origin, author, entity_type, event_type)]
+    query = json.dumps((str(project_id), branch, days, _utc_iso(until), filters))
+    return urlsafe_b64encode(sha256(query.encode()).digest()[:12]).decode()
+
+
+def _cursor_time(value: datetime) -> str:
+    # Basic ISO format with implicit UTC saves ten bytes per timestamp.
+    return _utc_iso(value).removesuffix("+00:00").replace("-", "").replace(":", "")
+
+
+def _write_cursor(
+    until: datetime, last_changed_at: datetime, snapshot: _Snapshot, iri: str, fingerprint: str
+) -> str:
+    key = (
+        f"{_BOUND_CURSOR_PREFIX}{fingerprint}|{_cursor_time(until)}|"
+        f"{_cursor_time(last_changed_at)}|{snapshot.to_cursor()}|{iri}"
+    )
     return urlsafe_b64encode(key.encode()).decode()
 
 
 def _read_cursor(
     cursor: str, days: int, now: datetime
-) -> tuple[datetime, datetime, _Snapshot, str]:
+) -> tuple[datetime, datetime, _Snapshot, str, str | None]:
     try:
-        window_end, last_changed_at, snapshot_text, iri = (
-            b64decode(cursor, altchars=b"-_", validate=True).decode().split("|", 3)
-        )
-        until = datetime.fromisoformat(window_end)
-        timestamp = datetime.fromisoformat(last_changed_at)
+        payload = b64decode(cursor, altchars=b"-_", validate=True).decode()
+        fingerprint = None
+        utc_suffix = ""
+        if payload.startswith(_BOUND_CURSOR_PREFIX):
+            fingerprint, payload = payload.removeprefix(_BOUND_CURSOR_PREFIX).split("|", 1)
+            utc_suffix = "+00:00"
+        window_end, last_changed_at, snapshot_text, iri = payload.split("|", 3)
+        until = datetime.fromisoformat(window_end + utc_suffix)
+        timestamp = datetime.fromisoformat(last_changed_at + utc_suffix)
         snapshot = _Snapshot.from_cursor(snapshot_text)
         since = until - timedelta(days=days)
         if (
@@ -303,7 +337,7 @@ def _read_cursor(
             raise ValueError
     except (ValueError, OverflowError) as exc:
         raise InvalidChangesCursor("Invalid changes cursor") from exc
-    return until, timestamp, snapshot, iri
+    return until, timestamp, snapshot, iri, fingerprint
 
 
 def _serialize_event(row: EntityChangeEvent) -> ChangeEvent:
@@ -877,6 +911,7 @@ class ChangeEventService:
     ) -> ProjectChangesResponse:
         until = datetime.now(UTC)
         position = None
+        cursor_fingerprint = None
         if cursor is None:
             # Every page reads the events this snapshot saw, so history recorded
             # while a reader pages through, whatever its timestamp, waits for
@@ -884,8 +919,20 @@ class ChangeEventService:
             snapshot_text = (await self._db.execute(select(_current_snapshot()))).scalar_one()
             snapshot = _Snapshot.from_postgresql(snapshot_text)
         else:
-            until, timestamp, snapshot, iri = _read_cursor(cursor, days, until)
+            until, timestamp, snapshot, iri, cursor_fingerprint = _read_cursor(cursor, days, until)
             position = timestamp, iri
+        fingerprint = _query_fingerprint(
+            project_id,
+            branch,
+            days,
+            until,
+            origin=origin,
+            author=author,
+            entity_type=entity_type,
+            event_type=event_type,
+        )
+        if cursor_fingerprint is not None and cursor_fingerprint != fingerprint:
+            raise InvalidChangesCursor("Invalid changes cursor")
         since = until - timedelta(days=days)
         filters = _event_filters(
             project_id,
@@ -913,7 +960,9 @@ class ChangeEventService:
         if len(rows) > limit:
             rows = rows[:limit]
             last = rows[-1]
-            next_cursor = _write_cursor(until, last.last_changed_at, snapshot, last.entity_iri)
+            next_cursor = _write_cursor(
+                until, last.last_changed_at, snapshot, last.entity_iri, fingerprint
+            )
 
         items = []
         if rows:

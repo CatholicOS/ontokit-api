@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from base64 import b64decode
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
@@ -16,7 +15,7 @@ from ontokit.api.routes.analytics import _begin_snapshot
 from ontokit.models.change_event import EntityChangeEvent
 from ontokit.models.project import Project
 from ontokit.schemas.analytics import ProjectChangesResponse
-from ontokit.services.change_event_service import ChangeEventService
+from ontokit.services.change_event_service import ChangeEventService, _read_cursor
 
 pytestmark = pytest.mark.integration
 
@@ -75,22 +74,20 @@ async def test_pages_read_while_history_is_written_show_the_first_pages_truth(
     assert [item.entity_iri for item in truth.items] == [IRI.format(n) for n in range(30)]
 
     # A backfill that began before the first page and commits after it.
-    in_flight = sessions()
-    in_flight.add(_event(project, 25, 0.5))
-    await in_flight.flush()
-    async with sessions() as other:
-        # A later transaction finishes first, so the first page's snapshot lists
-        # the backfill as running rather than placing it past its horizon.
-        await other.execute(text("SELECT pg_current_xact_id()"))
-        await other.commit()
+    async with sessions() as in_flight:
+        in_flight.add(_event(project, 25, 0.5))
+        await in_flight.flush()
+        async with sessions() as other:
+            # A later transaction finishes first, so the first page's snapshot lists
+            # the backfill as running rather than placing it past its horizon.
+            await other.execute(text("SELECT pg_current_xact_id()"))
+            await other.commit()
 
-    first = await read()
-    assert first.next_cursor is not None
-    snapshot = b64decode(first.next_cursor, altchars=b"-_").decode().split("|")[2]
-    assert snapshot.split(":")[2], snapshot
-
-    await in_flight.commit()
-    await in_flight.close()
+        first = await read()
+        assert first.next_cursor is not None
+        _, _, snapshot, _, _ = _read_cursor(first.next_cursor, days=7, now=datetime.now(UTC))
+        assert snapshot.in_progress, snapshot
+        await in_flight.commit()
     async with sessions() as writer:
         writer.add_all(
             [
@@ -107,13 +104,17 @@ async def test_pages_read_while_history_is_written_show_the_first_pages_truth(
         await writer.commit()
 
     pages = [first]
-    while pages[-1].next_cursor is not None:
-        pages.append(await read(pages[-1].next_cursor))
+    for _ in range(2):
+        cursor = pages[-1].next_cursor
+        assert cursor is not None
+        page = await read(cursor)
+        assert page.next_cursor != cursor, "Changes-feed cursor did not advance"
+        pages.append(page)
+    assert pages[-1].next_cursor is None
 
     seen = [item for page in pages for item in page.items]
     assert [item.entity_iri for item in seen] == [item.entity_iri for item in truth.items]
     assert [item.model_dump() for item in seen] == [item.model_dump() for item in truth.items]
-    assert len(pages) == 3
     assert all(page.summary == truth.summary for page in pages)
     assert all(page.window == pages[0].window for page in pages)
 
