@@ -50,7 +50,7 @@ async def notify_sitemap_remove(project_id: UUID) -> None:
 
 async def _post(payload: dict[str, str]) -> None:
     """POST to the frontend sitemap revalidation endpoint. Logs warnings on failure."""
-    url = f"{settings.frontend_url}/api/sitemap"
+    url = f"{settings.frontend_url.rstrip('/')}/api/sitemap"
     try:
         async with httpx.AsyncClient(timeout=10) as client:
             resp = await client.post(url, json=payload)

@@ -2,112 +2,122 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import pytest
 
 from ontokit.services import sitemap_notifier
 
 PROJECT_ID = uuid.UUID("12345678-1234-5678-1234-567812345678")
+FRONTEND_URL = "https://frontend.example.test"
+SITEMAP_URL = "https://frontend.example.test/api/sitemap"
 
 
 @pytest.fixture
-def mock_http_client() -> AsyncMock:
-    """Build and return a fully-configured AsyncMock HTTP client."""
-    mock_response = MagicMock()
-    mock_response.status_code = 200
+def sitemap_settings(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    settings = SimpleNamespace(frontend_url=FRONTEND_URL, revalidation_secret="test-secret")
+    monkeypatch.setattr(sitemap_notifier, "settings", settings)
+    return settings
 
+
+@pytest.fixture
+def mock_http_client(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     client = AsyncMock()
-    client.post = AsyncMock(return_value=mock_response)
-    client.__aenter__ = AsyncMock(return_value=client)
-    client.__aexit__ = AsyncMock(return_value=False)
+    client.post.return_value = httpx.Response(200)
+    client.__aenter__.return_value = client
+    monkeypatch.setattr(sitemap_notifier.httpx, "AsyncClient", Mock(return_value=client))
     return client
 
 
-def _extract_payload(mock_client: AsyncMock) -> dict[str, str]:
-    """Extract the JSON payload from the mocked post call."""
-    return mock_client.post.call_args.kwargs["json"]  # type: ignore[no-any-return]
-
-
 class TestNotifySitemapAdd:
-    """Tests for notify_sitemap_add()."""
-
     @pytest.mark.asyncio
-    async def test_does_nothing_when_not_configured(self) -> None:
-        """Returns early when frontend_url or revalidation_secret is empty."""
-        with (
-            patch.object(sitemap_notifier, "_is_configured", return_value=False),
-            patch("ontokit.services.sitemap_notifier.httpx.AsyncClient") as mock_cls,
-        ):
+    async def test_does_nothing_when_not_configured(
+        self, sitemap_settings: SimpleNamespace
+    ) -> None:
+        sitemap_settings.frontend_url = ""
+        with patch.object(sitemap_notifier.httpx, "AsyncClient") as mock_cls:
             await sitemap_notifier.notify_sitemap_add(PROJECT_ID)
             mock_cls.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_posts_add_payload(self, mock_http_client: AsyncMock) -> None:
-        """Posts the correct payload when configured."""
-        with (
-            patch.object(sitemap_notifier, "_is_configured", return_value=True),
-            patch.object(sitemap_notifier.settings, "frontend_url", "http://localhost:3000"),  # type: ignore[attr-defined]
-            patch.object(sitemap_notifier.settings, "revalidation_secret", "test-secret"),  # type: ignore[attr-defined]
-            patch(
-                "ontokit.services.sitemap_notifier.httpx.AsyncClient",
-                return_value=mock_http_client,
-            ),
-        ):
-            await sitemap_notifier.notify_sitemap_add(PROJECT_ID)
-            mock_http_client.post.assert_awaited_once()
-            payload = _extract_payload(mock_http_client)
-            assert payload["action"] == "add"
-            assert f"/projects/{PROJECT_ID}" in payload["url"]
+    @pytest.mark.parametrize("suffix", ["", "/"], ids=["no-slash", "trailing-slash"])
+    async def test_posts_add_payload(
+        self, mock_http_client: AsyncMock, sitemap_settings: SimpleNamespace, suffix: str
+    ) -> None:
+        sitemap_settings.frontend_url = FRONTEND_URL + suffix
+
+        await sitemap_notifier.notify_sitemap_add(PROJECT_ID)
+
+        mock_http_client.post.assert_awaited_once_with(
+            SITEMAP_URL,
+            json={"secret": "test-secret", "action": "add", "url": f"/projects/{PROJECT_ID}"},
+        )
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("sitemap_settings")
     async def test_includes_lastmod_when_provided(self, mock_http_client: AsyncMock) -> None:
-        """Includes lastmod in the payload when provided."""
         lastmod = datetime(2025, 6, 15, 12, 0, 0, tzinfo=UTC)
 
-        with (
-            patch.object(sitemap_notifier, "_is_configured", return_value=True),
-            patch.object(sitemap_notifier.settings, "frontend_url", "http://localhost:3000"),  # type: ignore[attr-defined]
-            patch.object(sitemap_notifier.settings, "revalidation_secret", "test-secret"),  # type: ignore[attr-defined]
-            patch(
-                "ontokit.services.sitemap_notifier.httpx.AsyncClient",
-                return_value=mock_http_client,
-            ),
-        ):
-            await sitemap_notifier.notify_sitemap_add(PROJECT_ID, lastmod=lastmod)
-            payload = _extract_payload(mock_http_client)
-            assert payload["lastmod"] == lastmod.isoformat()
+        await sitemap_notifier.notify_sitemap_add(PROJECT_ID, lastmod=lastmod)
+
+        assert mock_http_client.post.call_args.kwargs["json"]["lastmod"] == lastmod.isoformat()
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("sitemap_settings")
+    async def test_http_error_is_logged_without_raising(
+        self, mock_http_client: AsyncMock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        mock_http_client.post.return_value = httpx.Response(503, text="Unavailable")
+
+        await sitemap_notifier.notify_sitemap_add(PROJECT_ID)
+
+        assert (
+            sitemap_notifier.__name__,
+            logging.WARNING,
+            "Sitemap revalidation failed: 503 Unavailable",
+        ) in caplog.record_tuples
 
 
 class TestNotifySitemapRemove:
-    """Tests for notify_sitemap_remove()."""
-
     @pytest.mark.asyncio
-    async def test_does_nothing_when_not_configured(self) -> None:
-        """Returns early when not configured."""
-        with (
-            patch.object(sitemap_notifier, "_is_configured", return_value=False),
-            patch("ontokit.services.sitemap_notifier.httpx.AsyncClient") as mock_cls,
-        ):
+    async def test_does_nothing_when_not_configured(
+        self, sitemap_settings: SimpleNamespace
+    ) -> None:
+        sitemap_settings.revalidation_secret = ""
+        with patch.object(sitemap_notifier.httpx, "AsyncClient") as mock_cls:
             await sitemap_notifier.notify_sitemap_remove(PROJECT_ID)
             mock_cls.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_posts_remove_payload(self, mock_http_client: AsyncMock) -> None:
-        """Posts the correct remove payload when configured."""
-        with (
-            patch.object(sitemap_notifier, "_is_configured", return_value=True),
-            patch.object(sitemap_notifier.settings, "frontend_url", "http://localhost:3000"),  # type: ignore[attr-defined]
-            patch.object(sitemap_notifier.settings, "revalidation_secret", "test-secret"),  # type: ignore[attr-defined]
-            patch(
-                "ontokit.services.sitemap_notifier.httpx.AsyncClient",
-                return_value=mock_http_client,
-            ),
-        ):
-            await sitemap_notifier.notify_sitemap_remove(PROJECT_ID)
-            mock_http_client.post.assert_awaited_once()
-            payload = _extract_payload(mock_http_client)
-            assert payload["action"] == "remove"
-            assert f"/projects/{PROJECT_ID}" in payload["url"]
+    @pytest.mark.parametrize("suffix", ["", "/"], ids=["no-slash", "trailing-slash"])
+    async def test_posts_remove_payload(
+        self, mock_http_client: AsyncMock, sitemap_settings: SimpleNamespace, suffix: str
+    ) -> None:
+        sitemap_settings.frontend_url = FRONTEND_URL + suffix
+
+        await sitemap_notifier.notify_sitemap_remove(PROJECT_ID)
+
+        mock_http_client.post.assert_awaited_once_with(
+            SITEMAP_URL,
+            json={"secret": "test-secret", "action": "remove", "url": f"/projects/{PROJECT_ID}"},
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("sitemap_settings")
+    async def test_transport_error_is_logged_without_raising(
+        self, mock_http_client: AsyncMock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        mock_http_client.post.side_effect = httpx.ConnectError("Connection refused")
+
+        await sitemap_notifier.notify_sitemap_remove(PROJECT_ID)
+
+        assert (
+            sitemap_notifier.__name__,
+            logging.WARNING,
+            f"Sitemap revalidation request to {SITEMAP_URL} failed",
+        ) in caplog.record_tuples
