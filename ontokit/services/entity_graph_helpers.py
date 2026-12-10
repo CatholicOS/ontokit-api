@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from rdflib import Graph, URIRef
 from rdflib.namespace import OWL, RDF, RDFS
+from rdflib.term import Node
 
 
 def get_see_also_targets(graph: Graph, uri: URIRef) -> list[URIRef]:
@@ -48,21 +49,20 @@ def get_see_also_targets(graph: Graph, uri: URIRef) -> list[URIRef]:
 def get_see_also_referrers(graph: Graph, uri: URIRef) -> list[URIRef]:
     """Find classes that reference ``uri`` via seeAlso (direct or restriction).
 
-    Reverse of :func:`get_see_also_targets`. Only returns classes (subjects with
-    ``rdf:type owl:Class``) so callers don't surface arbitrary blank nodes.
+    Reverse of :func:`get_see_also_targets`. Returns only IRIs explicitly typed
+    as ``owl:Class``, deduplicated in discovery order.
     """
     seen: set[URIRef] = set()
     referrers: list[URIRef] = []
 
-    def _add(ref: URIRef) -> None:
-        if ref not in seen:
+    def _add(ref: Node) -> None:
+        if isinstance(ref, URIRef) and ref not in seen and (ref, RDF.type, OWL.Class) in graph:
             seen.add(ref)
             referrers.append(ref)
 
     # Direct reverse rdfs:seeAlso
     for subj in graph.subjects(RDFS.seeAlso, uri):
-        if isinstance(subj, URIRef):
-            _add(subj)
+        _add(subj)
 
     # Find restrictions that reference uri via someValuesFrom/allValuesFrom/hasValue
     for predicate in (OWL.someValuesFrom, OWL.allValuesFrom, OWL.hasValue):
@@ -70,7 +70,6 @@ def get_see_also_referrers(graph: Graph, uri: URIRef) -> list[URIRef]:
             on_prop = next(graph.objects(restriction, OWL.onProperty), None)
             if on_prop == RDFS.seeAlso:
                 for cls in graph.subjects(RDFS.subClassOf, restriction):
-                    if isinstance(cls, URIRef) and (cls, RDF.type, OWL.Class) in graph:
-                        _add(cls)
+                    _add(cls)
 
     return referrers

@@ -401,16 +401,35 @@ class TestBuildEntityGraphSeeAlso:
         assert str(EX.Related) in iris
 
     @pytest.mark.asyncio
-    async def test_incoming_see_also_on_focus(self) -> None:
-        """Reverse seeAlso — another class references the focus via seeAlso."""
+    async def test_incoming_see_also_is_class_scoped(self) -> None:
         g = _base_graph()
         g.add((EX.Referrer, RDF.type, OWL.Class))
         g.add((EX.Referrer, RDFS.seeAlso, EX.Person))
-        svc = _service_with_graph(g)
-        result = await svc.build_entity_graph(PROJECT_ID, str(EX.Person), BRANCH)
+        g.add((EX.Property, RDF.type, OWL.ObjectProperty))
+        g.add((EX.Property, RDFS.seeAlso, EX.Person))
+        g.add((EX.Person, RDFS.seeAlso, EX.Property))
+        g.add((EX.UnrelatedIndividual, RDF.type, OWL.NamedIndividual))
+        g.add((EX.UnrelatedIndividual, RDFS.seeAlso, EX.Person))
+
+        for owner, target in ((EX.Referrer, EX.Person), (EX.Person, EX.Untyped)):
+            restriction = BNode()
+            g.add((owner, RDFS.subClassOf, restriction))
+            g.add((restriction, RDF.type, OWL.Restriction))
+            g.add((restriction, OWL.onProperty, RDFS.seeAlso))
+            g.add((restriction, OWL.someValuesFrom, target))
+
+        result = await _service_with_graph(g).build_entity_graph(PROJECT_ID, str(EX.Person), BRANCH)
+
         assert result is not None
         iris = {n.iri for n in result.nodes}
-        assert str(EX.Referrer) in iris
+        assert {str(EX.Referrer), str(EX.Property), str(EX.Untyped)} <= iris
+        assert str(EX.UnrelatedIndividual) not in iris
+        see_also_edges = [(e.source, e.target) for e in result.edges if e.edge_type == "seeAlso"]
+        assert sorted(see_also_edges) == [
+            (str(EX.Person), str(EX.Property)),
+            (str(EX.Person), str(EX.Untyped)),
+            (str(EX.Referrer), str(EX.Person)),
+        ]
 
     @pytest.mark.asyncio
     async def test_incoming_restriction_see_also(self) -> None:

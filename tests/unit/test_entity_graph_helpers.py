@@ -135,15 +135,27 @@ class TestGetSeeAlsoReferrers:
         assert get_see_also_referrers(g, EX.B) == [EX.A]
 
     def test_only_returns_classes(self) -> None:
-        """If a referrer subject is not declared as owl:Class, exclude it."""
         g = Graph()
-        # Note: NotAClass is not declared as owl:Class
-        r = BNode()
-        g.add((EX.NotAClass, RDFS.subClassOf, r))
-        g.add((r, OWL.onProperty, RDFS.seeAlso))
-        g.add((r, OWL.someValuesFrom, EX.Target))
+        _make_class(g, "DirectClass", "BothClass", "RestrictionClass", "Target")
+        g.add((EX.Property, RDF.type, OWL.ObjectProperty))
+        g.add((EX.Individual, RDF.type, OWL.NamedIndividual))
+        non_classes = (EX.Property, EX.Individual, EX.Untyped)
 
-        assert get_see_also_referrers(g, EX.Target) == []
+        for referrer in (EX.DirectClass, EX.BothClass, *non_classes):
+            g.add((referrer, RDFS.seeAlso, EX.Target))
+
+        restriction = BNode()
+        g.add((restriction, RDF.type, OWL.Restriction))
+        g.add((restriction, OWL.onProperty, RDFS.seeAlso))
+        g.add((restriction, OWL.someValuesFrom, EX.Target))
+        for referrer in (EX.RestrictionClass, EX.BothClass, *non_classes):
+            g.add((referrer, RDFS.subClassOf, restriction))
+
+        assert get_see_also_referrers(g, EX.Target) == [
+            EX.DirectClass,
+            EX.BothClass,
+            EX.RestrictionClass,
+        ]
 
     def test_dedupes_when_same_referrer_appears_multiple_ways(self) -> None:
         g = Graph()
