@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -206,21 +207,101 @@ async def save_inline(
         )
 
 
-@pytest.mark.asyncio
-async def test_history_enqueue_timeout_does_not_block_landing(monkeypatch, caplog):
+@pytest.fixture
+async def history_enqueue_boundaries(monkeypatch):
+    from types import SimpleNamespace
+
     from ontokit.services import change_history_reconciler
 
-    async def unresponsive_queue(*_args, **_kwargs):
-        await asyncio.Event().wait()
-
-    monkeypatch.setattr(change_history_reconciler, "_ENQUEUE_TIMEOUT_SECONDS", 0.01, raising=False)
-    pool = Mock(enqueue_job=AsyncMock(side_effect=unresponsive_queue))
-    await asyncio.wait_for(
-        change_history_reconciler.enqueue_change_history(PROJECT, BRANCH, pool=pool), timeout=0.25
+    dispatch = AsyncMock(return_value="branch-head")
+    deadline = asyncio.timeout(None)
+    monkeypatch.setattr(
+        change_history_reconciler,
+        "asyncio",
+        SimpleNamespace(to_thread=dispatch, timeout=Mock(return_value=deadline)),
     )
+    return dispatch, deadline
 
-    pool.enqueue_job.assert_awaited_once()
-    assert "TimeoutError" in caplog.text
+
+@pytest.mark.asyncio
+async def test_history_enqueue_timeout_does_not_block_landing(history_enqueue_boundaries, caplog):
+    from ontokit.services import change_history_reconciler
+
+    _, deadline = history_enqueue_boundaries
+
+    async def stalled_enqueue(*_args, **_kwargs):
+        # The service deadline can fire only after enqueue has started.
+        deadline.reschedule(asyncio.get_running_loop().time())
+        await asyncio.Future()
+
+    pool = Mock(enqueue_job=AsyncMock(side_effect=stalled_enqueue))
+    async with asyncio.timeout(1):  # Deadlock guard
+        result = await change_history_reconciler.enqueue_change_history(PROJECT, BRANCH, pool=pool)
+
+    assert result is None
+    assert deadline.expired()
+    pool.enqueue_job.assert_awaited_once_with(
+        change_history_reconciler.RECONCILE_CHANGE_HISTORY_TASK,
+        str(PROJECT),
+        BRANCH,
+        _job_id=f"change-history:{PROJECT}:{BRANCH}:branch-head",
+    )
+    assert caplog.record_tuples == [
+        (
+            change_history_reconciler.__name__,
+            logging.WARNING,
+            f"Failed to queue change history for project {PROJECT} branch {BRANCH} (TimeoutError)",
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_history_enqueue_branch_head_failure_returns_without_enqueue(
+    history_enqueue_boundaries, caplog
+):
+    from ontokit.services import change_history_reconciler
+
+    dispatch, _ = history_enqueue_boundaries
+    dispatch.side_effect = OSError("branch-head lookup failed")
+    pool = Mock(enqueue_job=AsyncMock())
+
+    result = await change_history_reconciler.enqueue_change_history(PROJECT, BRANCH, pool=pool)
+
+    assert result is None
+    dispatch.assert_awaited_once_with(change_history_reconciler._branch_head, None, PROJECT, BRANCH)
+    pool.enqueue_job.assert_not_awaited()
+    assert caplog.record_tuples == [
+        (
+            change_history_reconciler.__name__,
+            logging.WARNING,
+            f"Failed to queue change history for project {PROJECT} branch {BRANCH} (OSError)",
+        )
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("history_enqueue_boundaries")
+async def test_history_enqueue_queue_failure_returns_after_enqueue(caplog):
+    from ontokit.services import change_history_reconciler
+
+    pool = Mock(enqueue_job=AsyncMock(side_effect=ConnectionError("queue unavailable")))
+
+    result = await change_history_reconciler.enqueue_change_history(PROJECT, BRANCH, pool=pool)
+
+    assert result is None
+    pool.enqueue_job.assert_awaited_once_with(
+        change_history_reconciler.RECONCILE_CHANGE_HISTORY_TASK,
+        str(PROJECT),
+        BRANCH,
+        _job_id=f"change-history:{PROJECT}:{BRANCH}:branch-head",
+    )
+    assert caplog.record_tuples == [
+        (
+            change_history_reconciler.__name__,
+            logging.WARNING,
+            f"Failed to queue change history for project {PROJECT} branch {BRANCH} (ConnectionError)",
+        )
+    ]
 
 
 @pytest.mark.asyncio
