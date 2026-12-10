@@ -2,7 +2,6 @@
 
 import asyncio
 from io import BytesIO
-from typing import Any
 from uuid import UUID
 
 from minio import Minio
@@ -21,15 +20,16 @@ class StorageError(Exception):
     pass
 
 
-def _read_and_release(response: Any) -> bytes:
-    # urllib3's release_conn() can do socket I/O; combine with read() so the
-    # whole response lifecycle stays off the event loop.
+def _download_and_release(client: Minio, bucket_name: str, object_name: str) -> bytes:
+    # Keep ownership in the worker even if the caller is cancelled while awaiting it.
+    response = client.get_object(bucket_name=bucket_name, object_name=object_name)
     try:
-        data: bytes = response.read()
-        return data
+        return response.read()
     finally:
-        response.close()
-        response.release_conn()
+        try:
+            response.close()
+        finally:
+            response.release_conn()
 
 
 class StorageService:
@@ -98,12 +98,9 @@ class StorageService:
             StorageError: If the download fails
         """
         try:
-            response = await asyncio.to_thread(
-                self.client.get_object,
-                bucket_name=self.bucket,
-                object_name=object_name,
+            return await asyncio.to_thread(
+                _download_and_release, self.client, self.bucket, object_name
             )
-            return await asyncio.to_thread(_read_and_release, response)
         except S3Error as e:
             raise StorageError(f"Failed to download file: {e}") from e
 
