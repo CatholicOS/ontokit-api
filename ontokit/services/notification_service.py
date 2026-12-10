@@ -93,28 +93,29 @@ class NotificationService:
     ) -> NotificationListResponse:
         """List notifications for a user."""
         base_filter = Notification.user_id == user_id
+        unread_filter = Notification.is_read.is_(False)
 
         query = select(Notification).where(base_filter)
         if unread_only:
-            query = query.where(Notification.is_read.is_(False))
-        query = query.order_by(Notification.created_at.desc()).limit(100)
+            query = query.where(unread_filter)
+        query = query.order_by(Notification.created_at.desc(), Notification.id.desc()).limit(100)
 
         result = await self.db.execute(query)
         notifications = list(result.scalars().all())
 
-        # Total count (respecting unread_only filter)
-        count_query = select(func.count()).select_from(Notification).where(base_filter)
         if unread_only:
-            count_query = count_query.where(Notification.is_read.is_(False))
-        total = (await self.db.execute(count_query)).scalar() or 0
-
-        # Unread count (always computed)
-        unread_count_result = await self.db.execute(
-            select(func.count())
-            .select_from(Notification)
-            .where(base_filter, Notification.is_read.is_(False))
-        )
-        unread_count = unread_count_result.scalar() or 0
+            count_query = (
+                select(func.count()).select_from(Notification).where(base_filter, unread_filter)
+            )
+            unread_count = (await self.db.execute(count_query)).scalar_one()
+            total = unread_count
+        else:
+            counts_query = (
+                select(func.count(), func.count().filter(unread_filter))
+                .select_from(Notification)
+                .where(base_filter)
+            )
+            total, unread_count = (await self.db.execute(counts_query)).one()
 
         return NotificationListResponse(
             items=[NotificationResponse.model_validate(n) for n in notifications],

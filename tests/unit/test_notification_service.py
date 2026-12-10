@@ -170,50 +170,96 @@ class TestListNotifications:
     """Tests for list_notifications()."""
 
     @pytest.mark.asyncio
-    async def test_returns_items_with_unread_count(
+    async def test_mixed_listing_counts_all_rows_and_unread_rows_together(
         self, service: NotificationService, mock_db: AsyncMock
     ) -> None:
-        """list_notifications returns items, total, and unread_count."""
-        notif1 = _make_notification_obj(is_read=False)
-        notif2 = _make_notification_obj(is_read=True)
-
-        # First execute: items query
+        notifications = [_make_notification_obj(), _make_notification_obj(is_read=True)]
         items_result = MagicMock()
-        items_result.scalars.return_value.all.return_value = [notif1, notif2]
-
-        # Second execute: total count
-        total_result = MagicMock()
-        total_result.scalar.return_value = 2
-
-        # Third execute: unread count
-        unread_result = MagicMock()
-        unread_result.scalar.return_value = 1
-
-        mock_db.execute.side_effect = [items_result, total_result, unread_result]
+        items_result.scalars.return_value.all.return_value = notifications
+        count_result = MagicMock()
+        count_result.one.return_value = (150, 120)
+        mock_db.execute.side_effect = [items_result, count_result, count_result]
 
         response = await service.list_notifications(USER_ID)
-        assert response.total == 2
-        assert response.unread_count == 1
-        assert len(response.items) == 2
+
+        assert mock_db.execute.await_count == 2
+        items_query, count_query = (call.args[0] for call in mock_db.execute.await_args_list)
+        assert str(items_query.whereclause) == "notifications.user_id = :user_id_1"
+        assert str(count_query.whereclause) == "notifications.user_id = :user_id_1"
+        assert count_query.compile().params == {"user_id_1": USER_ID}
+        assert "count(*) FILTER (WHERE notifications.is_read IS false)" in str(count_query)
+        assert "LIMIT" not in str(count_query)
+        assert [item.id for item in response.items] == [row.id for row in notifications]
+        assert [item.is_read for item in response.items] == [False, True]
+        assert (response.total, response.unread_count) == (150, 120)
 
     @pytest.mark.asyncio
-    async def test_empty_results(self, service: NotificationService, mock_db: AsyncMock) -> None:
-        """list_notifications returns zeroes for empty results."""
+    async def test_unread_only_listing_reuses_its_count(
+        self, service: NotificationService, mock_db: AsyncMock
+    ) -> None:
+        notification = _make_notification_obj()
         items_result = MagicMock()
-        items_result.scalars.return_value.all.return_value = []
-
-        total_result = MagicMock()
-        total_result.scalar.return_value = 0
-
-        unread_result = MagicMock()
-        unread_result.scalar.return_value = 0
-
-        mock_db.execute.side_effect = [items_result, total_result, unread_result]
+        items_result.scalars.return_value.all.return_value = [notification]
+        count_result = MagicMock()
+        count_result.scalar_one.return_value = 120
+        mock_db.execute.side_effect = [items_result, count_result, count_result]
 
         response = await service.list_notifications(USER_ID, unread_only=True)
-        assert response.total == 0
-        assert response.unread_count == 0
+
+        assert mock_db.execute.await_count == 2
+        items_query, count_query = (call.args[0] for call in mock_db.execute.await_args_list)
+        unread_filter = "notifications.user_id = :user_id_1 AND notifications.is_read IS false"
+        assert str(items_query.whereclause) == unread_filter
+        assert str(count_query.whereclause) == unread_filter
+        assert count_query.compile().params == {"user_id_1": USER_ID}
+        assert len(count_query.selected_columns) == 1
+        assert "LIMIT" not in str(count_query)
+        assert [item.id for item in response.items] == [notification.id]
+        assert (response.total, response.unread_count) == (120, 120)
+
+    @pytest.mark.parametrize("unread_only", [False, True])
+    @pytest.mark.asyncio
+    async def test_empty_results(
+        self, service: NotificationService, mock_db: AsyncMock, unread_only: bool
+    ) -> None:
+        result = MagicMock()
+        result.scalars.return_value.all.return_value = []
+        result.scalar_one.return_value = 0
+        result.one.return_value = (0, 0)
+        mock_db.execute.return_value = result
+
+        response = await service.list_notifications(USER_ID, unread_only=unread_only)
+
+        assert mock_db.execute.await_count == 2
+        assert (response.total, response.unread_count) == (0, 0)
         assert response.items == []
+
+    @pytest.mark.asyncio
+    async def test_orders_equal_timestamps_by_id_before_applying_limit(
+        self, service: NotificationService, mock_db: AsyncMock
+    ) -> None:
+        timestamp = datetime(2026, 12, 10, tzinfo=UTC)
+        ids = [uuid.UUID(int=value) for value in range(101, 1, -1)]
+        notifications = []
+        for notification_id in ids:
+            notification = _make_notification_obj()
+            notification.id = notification_id
+            notification.created_at = timestamp
+            notifications.append(notification)
+        result = MagicMock()
+        result.scalars.return_value.all.return_value = notifications
+        result.one.return_value = (101, 101)
+        mock_db.execute.return_value = result
+
+        response = await service.list_notifications(USER_ID)
+
+        items_query = mock_db.execute.await_args_list[0].args[0].compile()
+        assert "ORDER BY notifications.created_at DESC, notifications.id DESC" in str(items_query)
+        assert "LIMIT :param_1" in str(items_query)
+        assert items_query.params["param_1"] == 100
+        assert [item.id for item in response.items] == ids
+        assert {item.created_at for item in response.items} == {timestamp}
+        assert (response.total, response.unread_count) == (101, 101)
 
 
 class TestMarkRead:

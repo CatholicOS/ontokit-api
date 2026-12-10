@@ -111,6 +111,10 @@ class _FakeResult:
     def scalar(self) -> Any:
         return self._rows[0] if self._rows else None
 
+    def one(self) -> Any:
+        (row,) = self._rows
+        return row
+
     def scalars(self) -> _FakeResult:
         return self
 
@@ -601,11 +605,12 @@ class TestNullProjectSerialization:
 
             async def execute(self, _stmt: Any) -> _FakeResult:
                 self.calls += 1
-                return _FakeResult(rows) if self.calls == 1 else _FakeResult([2])
+                return _FakeResult(rows) if self.calls == 1 else _FakeResult([(2, 2)])
 
         service = NotificationService(_ListSession())  # type: ignore[arg-type]
         result = await service.list_notifications("zid-damienriehl")
 
         assert len(result.items) == 2
+        assert (result.total, result.unread_count) == (2, 2)
         assert result.items[0].project_id is None
         assert result.items[1].project_id is not None
