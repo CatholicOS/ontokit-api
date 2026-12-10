@@ -40,7 +40,7 @@ import re
 from typing import Annotated, TypeVar
 from uuid import UUID
 
-from fastapi import Depends
+from fastapi import Depends, Response
 from pydantic import BaseModel
 from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -80,6 +80,9 @@ from ontokit.schemas.pull_request import (
 EMAIL_PLACEHOLDER = "[email hidden]"
 
 _Run = TypeVar("_Run", bound=BaseModel)
+
+# Keep commas inside quoted directive values, such as no-cache="X-Name, X-ID".
+_CACHE_DIRECTIVE = re.compile(r'(?:[^",]|"(?:[^"\\]|\\.)*")+')
 
 _EMAIL = re.compile(
     # A dotted domain, or any address inside angle brackets ("<root@buildhost>").
@@ -135,7 +138,23 @@ async def _sees_identity_dependency(
     project_id: UUID,
     user: OptionalUser,
     db: Annotated[AsyncSession, Depends(get_db)],
+    response: Response,
 ) -> bool:
+    headers = response.headers
+    cache_control = ", ".join(headers.getlist("Cache-Control"))
+    directives = [
+        directive
+        for value in _CACHE_DIRECTIVE.findall(cache_control)
+        if (directive := value.strip())
+        and directive.partition("=")[0].strip().lower() not in {"private", "public", "s-maxage"}
+    ]
+    headers["Cache-Control"] = ", ".join(["private", *directives])
+
+    vary = ", ".join(headers.getlist("Vary"))
+    vary_fields = {field.strip().lower() for field in vary.split(",")}
+    if vary_fields.isdisjoint({"*", "authorization"}):
+        headers["Vary"] = f"{vary}, Authorization" if vary else "Authorization"
+
     return await caller_sees_identity(db, project_id, user)
 
 
