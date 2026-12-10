@@ -3,6 +3,7 @@
 import logging
 import secrets
 import uuid
+from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID
@@ -36,6 +37,7 @@ from ontokit.models.suggestion_session import SuggestionSession
 from ontokit.models.user_github_token import UserGitHubToken
 from ontokit.schemas.project import ProjectRole
 from ontokit.schemas.pull_request import (
+    MAX_COMMENT_REPLY_DEPTH,
     BranchCreate,
     BranchInfo,
     BranchListResponse,
@@ -1331,12 +1333,36 @@ class PullRequestService:
 
     # Comments
 
+    async def _validate_comment_parent(self, pr_id: UUID, parent_id: UUID) -> None:
+        """Verify that a reply fits within the depth limit of its original thread."""
+        for _ in range(MAX_COMMENT_REPLY_DEPTH):
+            result = await self.db.execute(
+                select(PullRequestComment).where(
+                    PullRequestComment.id == parent_id,
+                    PullRequestComment.pull_request_id == pr_id,
+                )
+            )
+            parent = result.scalar_one_or_none()
+            if parent is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Parent comment not found",
+                )
+            if parent.parent_id is None:
+                return
+            parent_id = parent.parent_id
+
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Replies cannot exceed {MAX_COMMENT_REPLY_DEPTH} levels below a root comment",
+        )
+
     async def create_comment(
         self, project_id: UUID, pr_number: int, comment_create: CommentCreate, user: CurrentUser
     ) -> CommentResponse:
         """Create a comment on a pull request."""
         project = await self._get_project(project_id)
-        pr = await self._get_pr(project_id, pr_number)
+        pr = await self._get_pr(project_id, pr_number, load_related=False)
 
         if not self._can_view(project, user):
             raise HTTPException(
@@ -1344,19 +1370,8 @@ class PullRequestService:
                 detail="You don't have access to this project",
             )
 
-        # Validate parent comment if provided
-        if comment_create.parent_id:
-            parent_result = await self.db.execute(
-                select(PullRequestComment).where(
-                    PullRequestComment.id == comment_create.parent_id,
-                    PullRequestComment.pull_request_id == pr.id,
-                )
-            )
-            if not parent_result.scalar_one_or_none():
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail="Parent comment not found",
-                )
+        if comment_create.parent_id is not None:
+            await self._validate_comment_parent(pr.id, comment_create.parent_id)
 
         # Create comment
         db_comment = PullRequestComment(
@@ -1395,7 +1410,7 @@ class PullRequestService:
                     logger.warning(f"Failed to create GitHub comment: {e}")
 
         await self.db.commit()
-        await self.db.refresh(db_comment, ["replies"])
+        await self.db.refresh(db_comment)
 
         return self._to_comment_response(db_comment)
 
@@ -1411,21 +1426,35 @@ class PullRequestService:
                 detail="You don't have access to this project",
             )
 
-        pr = await self._get_pr(project_id, pr_number)
+        pr = await self._get_pr(project_id, pr_number, load_related=False)
 
-        # Get top-level comments only (not replies)
         result = await self.db.execute(
             select(PullRequestComment)
-            .options(selectinload(PullRequestComment.replies, recursion_depth=-1))
-            .where(
-                PullRequestComment.pull_request_id == pr.id,
-                PullRequestComment.parent_id.is_(None),
-            )
-            .order_by(PullRequestComment.created_at.asc())
+            .where(PullRequestComment.pull_request_id == pr.id)
+            .order_by(PullRequestComment.created_at.asc(), PullRequestComment.id.asc())
         )
-        comments = result.scalars().all()
 
-        items = [self._to_comment_response(c) for c in comments]
+        comments = {row.id: self._to_comment_response(row) for row in result.scalars().all()}
+        children: dict[UUID, list[CommentResponse]] = defaultdict(list)
+        pending: list[tuple[CommentResponse, int]] = []
+        for comment in comments.values():
+            if comment.parent_id is not None and comment.parent_id in comments:
+                children[comment.parent_id].append(comment)
+            else:
+                pending.append((comment, 0))
+
+        nested_ids: set[UUID] = set()
+        while pending:
+            comment, depth = pending.pop()
+            replies = children.get(comment.id, [])
+            if depth == MAX_COMMENT_REPLY_DEPTH:
+                pending.extend((reply, 0) for reply in replies)
+            else:
+                comment.replies.extend(replies)
+                nested_ids.update(reply.id for reply in replies)
+                pending.extend((reply, depth + 1) for reply in replies)
+
+        items = [comment for comment in comments.values() if comment.id not in nested_ids]
         return CommentListResponse(items=items, total=len(items))
 
     async def update_comment(
@@ -1438,11 +1467,15 @@ class PullRequestService:
     ) -> CommentResponse:
         """Update a comment."""
         await self._get_project(project_id)
-        pr = await self._get_pr(project_id, pr_number)
+        pr = await self._get_pr(project_id, pr_number, load_related=False)
 
         result = await self.db.execute(
             select(PullRequestComment)
-            .options(selectinload(PullRequestComment.replies, recursion_depth=-1))
+            .options(
+                selectinload(
+                    PullRequestComment.replies, recursion_depth=MAX_COMMENT_REPLY_DEPTH - 1
+                )
+            )
             .where(
                 PullRequestComment.id == comment_id,
                 PullRequestComment.pull_request_id == pr.id,
@@ -1465,9 +1498,9 @@ class PullRequestService:
 
         comment.body = comment_update.body
         await self.db.commit()
-        await self.db.refresh(comment)
+        await self.db.refresh(comment, ["updated_at"])
 
-        return self._to_comment_response(comment)
+        return self._to_comment_response(comment, remaining_depth=MAX_COMMENT_REPLY_DEPTH)
 
     async def delete_comment(
         self, project_id: UUID, pr_number: int, comment_id: UUID, user: CurrentUser
@@ -2324,17 +2357,19 @@ class PullRequestService:
         require_visible_project(project)
         return project
 
-    async def _get_pr(self, project_id: UUID, pr_number: int) -> PullRequest:
+    async def _get_pr(
+        self, project_id: UUID, pr_number: int, *, load_related: bool = True
+    ) -> PullRequest:
         """Get a pull request by project ID and PR number or raise 404."""
-        result = await self.db.execute(
-            select(PullRequest)
-            .options(selectinload(PullRequest.reviews))
-            .options(selectinload(PullRequest.comments))
-            .where(
-                PullRequest.project_id == project_id,
-                PullRequest.pr_number == pr_number,
-            )
+        query = select(PullRequest).where(
+            PullRequest.project_id == project_id,
+            PullRequest.pr_number == pr_number,
         )
+        if load_related:
+            query = query.options(
+                selectinload(PullRequest.reviews), selectinload(PullRequest.comments)
+            )
+        result = await self.db.execute(query)
         pr = result.scalar_one_or_none()
 
         if pr is None:
@@ -2471,9 +2506,18 @@ class PullRequestService:
             created_at=review.created_at,
         )
 
-    def _to_comment_response(self, comment: PullRequestComment) -> CommentResponse:
+    def _to_comment_response(
+        self, comment: PullRequestComment, *, remaining_depth: int = 0
+    ) -> CommentResponse:
         """Convert PullRequestComment model to response schema."""
-        replies = [self._to_comment_response(r) for r in comment.replies]
+        replies = (
+            [
+                self._to_comment_response(reply, remaining_depth=remaining_depth - 1)
+                for reply in comment.replies
+            ]
+            if remaining_depth > 0
+            else []
+        )
 
         return CommentResponse(
             id=comment.id,

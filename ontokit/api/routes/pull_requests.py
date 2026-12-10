@@ -317,8 +317,9 @@ async def list_comments(
     """
     List comments for a pull request.
 
-    Returns top-level comments with their replies nested. Readers who are not
-    project members receive `author_id` and `author` as null at every level.
+    Returns bounded comment threads. Older replies beyond the depth limit start
+    additional subthreads and retain their original parent IDs. Readers who are
+    not project members receive `author_id` and `author` as null at every level.
     """
     comments = await service.list_comments(project_id, pr_number, user)
     return comments if sees_identity else redact_comments(comments)
@@ -341,6 +342,7 @@ async def create_comment(
 
     - Anyone with view access can comment
     - Use parent_id to create a reply to an existing comment
+    - Replies beyond the depth limit return HTTP 422
     """
     return await service.create_comment(project_id, pr_number, comment, user)
 

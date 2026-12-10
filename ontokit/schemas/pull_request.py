@@ -139,6 +139,10 @@ class ReviewListResponse(BaseModel):
 
 # Comment Schemas
 
+# Top-level comments have depth 0. Both writes and response trees allow this
+# many parent-child links below a root.
+MAX_COMMENT_REPLY_DEPTH = 10
+
 
 class CommentBase(BaseModel):
     """Base comment fields."""
@@ -149,7 +153,13 @@ class CommentBase(BaseModel):
 class CommentCreate(CommentBase):
     """Schema for creating a comment."""
 
-    parent_id: UUID | None = Field(default=None, description="Parent comment ID for replies")
+    parent_id: UUID | None = Field(
+        default=None,
+        description=(
+            f"Parent comment ID for replies. Maximum reply depth is {MAX_COMMENT_REPLY_DEPTH}, "
+            "counting a top-level comment as depth 0."
+        ),
+    )
 
 
 class CommentUpdate(BaseModel):
@@ -177,8 +187,14 @@ class CommentResponse(CommentBase):
 class CommentListResponse(BaseModel):
     """List of comments for a pull request."""
 
-    items: list[CommentResponse]
-    total: int
+    items: list[CommentResponse] = Field(
+        description=(
+            f"Comment threads with up to {MAX_COMMENT_REPLY_DEPTH} reply levels. "
+            "Legacy replies beyond this depth start additional subthreads with their original "
+            "parent IDs."
+        )
+    )
+    total: int = Field(description="Number of entries in items, including legacy subthreads.")
 
 
 # Branch Schemas
