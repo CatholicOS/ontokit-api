@@ -26,10 +26,10 @@ For a redacted reader:
 - emails, names, and user IDs read null (field names stay present);
 - lists of people (``top_editors``, contributors, ``authors``, members) read
   ``[]``; counts that identify nobody stay;
-- commit messages lose trailer lines that name a person (``Co-authored-by``,
+- commit messages lose person trailer lines (``Co-authored-by``,
   ``Signed-off-by``, ``Reviewed-by`` and the like, with or without an email
-  address) or carry an email address, and any other email address in a commit
-  message reads ``[email hidden]``. Pull request titles,
+  address) and email-bearing trailers in the final footer. Other email
+  addresses in a commit message read ``[email hidden]``. Pull request titles,
   descriptions, and review and comment bodies are the project's work product
   and stay verbatim.
 """
@@ -167,13 +167,31 @@ SeesIdentity = Annotated[bool, Depends(_sees_identity_dependency)]
 # ---------------------------------------------------------------------------
 
 
+def _commit_trailer_block(lines: list[str]) -> range:
+    """Find a final paragraph of trailer lines separated from the message by a blank line."""
+    end = len(lines)
+    while end and not lines[end - 1].strip():
+        end -= 1
+
+    for index in range(end - 1, -1, -1):
+        line = lines[index]
+        if not line.strip():
+            if any(previous.strip() for previous in lines[:index]):
+                return range(index + 1, end)
+            break
+        if not (_TRAILER.match(line) or _PERSON_TRAILER.match(line)):
+            break
+    return range(0)
+
+
 def redact_commit_message(message: str) -> str:
-    """Drop person and email-bearing trailer lines and mask any other email address."""
+    """Remove person lines and email-bearing footer trailers, then mask remaining addresses."""
     lines = message.split("\n")
+    trailer_block = _commit_trailer_block(lines)
     kept = [
         line
-        for line in lines
-        if not (_PERSON_TRAILER.match(line) or (_TRAILER.match(line) and _EMAIL.search(line)))
+        for index, line in enumerate(lines)
+        if not (_PERSON_TRAILER.match(line) or (index in trailer_block and _EMAIL.search(line)))
     ]
     text = "\n".join(kept)
     if len(kept) != len(lines):

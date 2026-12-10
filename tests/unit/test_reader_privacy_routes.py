@@ -572,3 +572,43 @@ def test_redaction_never_mutates_the_service_objects(
 )
 def test_commit_message_loses_email_trailers(message: str, expected: str) -> None:
     assert redact_commit_message(message) == expected
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        pytest.param(
+            "Contact: ada@example.org for the glossary\n",
+            f"Contact: {EMAIL_PLACEHOLDER} for the glossary\n",
+            id="single-line-subject",
+        ),
+        pytest.param(
+            "Update glossary\nContact: ada@example.org\n",
+            f"Update glossary\nContact: {EMAIL_PLACEHOLDER}\n",
+            id="without-footer-separator",
+        ),
+        pytest.param(
+            "Update glossary\n\nContext: imported labels\nSee the glossary for details.\n"
+            "Reviewed-by: Ada Lovelace\nContact: ada@example.org",
+            f"Update glossary\n\nContext: imported labels\nSee the glossary for details.\n"
+            f"Contact: {EMAIL_PLACEHOLDER}",
+            id="final-paragraph-with-prose",
+        ),
+        pytest.param(
+            "Update glossary\n\nContact: ada@example.org\nContext: imported labels\n\n"
+            "Refs: #12\nNotify: build@example.org\nCo-authored-by: B\nChange-Id: I123\n",
+            f"Update glossary\n\nContact: {EMAIL_PLACEHOLDER}\nContext: imported labels\n\n"
+            "Refs: #12\nChange-Id: I123",
+            id="trailer-like-prose-and-mixed-footer",
+        ),
+        pytest.param(
+            "Update glossary\r\n\r\nContact: <root@buildhost> for the import\r\n \t\r\n"
+            "From-host: <root@buildhost>\r\nRefs: #12\r\n\r\n",
+            f"Update glossary\r\n\r\nContact: {EMAIL_PLACEHOLDER} for the import\r\n \t\r\n"
+            "Refs: #12",
+            id="crlf-with-whitespace-separator",
+        ),
+    ],
+)
+def test_commit_message_preserves_email_bearing_prose(message: str, expected: str) -> None:
+    assert redact_commit_message(message) == expected
