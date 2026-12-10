@@ -2,11 +2,49 @@ from dataclasses import replace
 from statistics import median
 from time import perf_counter
 
+import pytest
+from rdflib import RDFS
+
 from ontokit.schemas.compare import DecisionOrphan
 from ontokit.services.compare_decision_closure import plan_decisions
 from ontokit.services.compare_decision_service import DecisionInput
 from ontokit.services.compare_service import DecisionMark, compare_graphs
 from tests.unit.test_compare_hierarchy import graph
+
+
+@pytest.mark.parametrize(
+    ("declaration_type", "owned_edge", "related_property"),
+    [("Class", "subClassOf", RDFS.subClassOf), ("ObjectProperty", "range", RDFS.range)],
+)
+def test_accepting_entity_removal_closes_its_own_live_removals(
+    declaration_type: str, owned_edge: str, related_property: str
+) -> None:
+    result = compare_graphs(
+        graph(f"""
+            :Target a owl:{declaration_type} ; rdfs:label "Target"@en, "Historic"@es ;
+                rdfs:{owned_edge} :Root .
+            :Other a owl:Class ; rdfs:seeAlso :Target .
+        """),
+        graph(":Other a owl:Class ."),
+    )
+    declaration = next(item for item in result.items if item.change_type == "entity_removed")
+    rejected = next(item for item in result.items if item.language == "en")
+    rejected.decision = DecisionMark("rejected")
+    historical = next(item for item in result.items if item.language == "es")
+    historical.decision = DecisionMark("rejected", state="superseded", superseded_by="a" * 32)
+    owned = next(item for item in result.items if item.property == str(related_property))
+
+    plan = plan_decisions(
+        result.items, result.hierarchy, [DecisionInput(declaration.change_id, "accepted")]
+    )
+
+    assert set(plan.inputs) == {declaration.change_id, rejected.change_id, owned.change_id}
+    assert {item.change_id for item in plan.closure} == {rejected.change_id, owned.change_id}
+    assert {entry.decision for entry in plan.inputs.values()} == {"accepted"}
+    assert plan.reverses_rejections == [rejected]
+    assert plan.will_overwrite == 1
+    assert rejected.decision.decision == "rejected"
+    assert historical.decision.state == "superseded"
 
 
 def test_accepting_dependent_requires_reversing_its_rejected_declaration() -> None:

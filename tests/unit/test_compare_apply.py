@@ -8,6 +8,8 @@ import pytest
 from rdflib import Graph
 from rdflib.compare import isomorphic
 
+from ontokit.services.compare_decision_closure import plan_decisions
+from ontokit.services.compare_decision_service import DecisionInput
 from ontokit.services.compare_service import (
     ApplyError,
     ChangeValue,
@@ -69,17 +71,29 @@ def test_accepting_a_subset_yields_exactly_that_subset(graphs: tuple[Graph, Grap
     assert _ids(compare_graphs(base, result).items) == _ids(chosen)
 
 
-def test_accepting_all_entity_removals_drops_statements_and_owned_blank_nodes() -> None:
+@pytest.mark.parametrize(
+    "declaration_and_edge",
+    [
+        "a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ;"
+        " owl:someValuesFrom :B ]",
+        "a owl:ObjectProperty ; rdfs:range :B",
+    ],
+)
+def test_accepting_only_entity_removal_drops_its_statements(declaration_and_edge: str) -> None:
     base = _graph(
         PREFIXES
-        + ':A a owl:Class ; rdfs:label "A"@en ;'
-        + " rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ] .\n"
-        + ":B a owl:Class .\n"
+        + f':A {declaration_and_edge} ; rdfs:label "A"@en .\n'
+        + ":B a owl:Class ; rdfs:seeAlso :A .\n"
     )
     head = _graph(PREFIXES + ":B a owl:Class .\n")
-    items = compare_graphs(base, head).items
-    assert sum(i.change_type == "entity_removed" for i in items) == 1
-    assert isomorphic(apply_accepted(base, head, items), head)
+    comparison = compare_graphs(base, head)
+    (declaration,) = (item for item in comparison.items if item.change_type == "entity_removed")
+    plan = plan_decisions(
+        comparison.items, comparison.hierarchy, [DecisionInput(declaration.change_id, "accepted")]
+    )
+    accepted = [item for item in comparison.items if item.change_id in plan.inputs]
+    expected = _graph(PREFIXES + ":B a owl:Class ; rdfs:seeAlso :A .\n")
+    assert isomorphic(apply_accepted(base, head, accepted), expected)
 
 
 def test_edited_value_replaces_the_proposal(graphs: tuple[Graph, Graph]) -> None:

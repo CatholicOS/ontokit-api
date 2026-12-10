@@ -77,6 +77,24 @@ def plan_decisions(
             for dependency in _dependencies(item):
                 dependents[dependency].append(item.change_id)
 
+    removed_entities = {
+        by_id[entry.change_id].entity.iri: entry.change_id
+        for entry in inputs.values()
+        if entry.decision == "accepted" and by_id[entry.change_id].change_type == "entity_removed"
+    }
+    owned_removals: dict[str, list[str]] = defaultdict(list)
+    if removed_entities:
+        for item in items:
+            declaration_id = removed_entities.get(item.entity.iri)
+            if (
+                declaration_id is not None
+                and item.change_id != declaration_id
+                and item.before is not None
+                and item.after is None
+                and (item.decision is None or item.decision.state != "superseded")
+            ):
+                owned_removals[declaration_id].append(item.change_id)
+
     pending = deque(inputs.values())
     required = {change_id: entry.decision for change_id, entry in inputs.items()}
     expanded_moves: set[tuple[HierarchyKind, str, str]] = set()
@@ -117,10 +135,10 @@ def plan_decisions(
                     require(other, decision)
 
         if decision == "accepted":
-            for dependency in _dependencies(item):
-                declaration = by_id[dependency]
-                if current_decision(declaration) == "rejected":
-                    reverses[dependency] = declaration
+            for dependency in (*_dependencies(item), *owned_removals.get(change_id, ())):
+                required_item = by_id[dependency]
+                if current_decision(required_item) == "rejected":
+                    reverses[dependency] = required_item
                 require(dependency, decision)
         elif decision == "rejected" and item.change_type == "entity_added":
             for dependent in dependents.get(change_id, ()):

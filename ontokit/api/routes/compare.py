@@ -767,6 +767,10 @@ async def _marked_items(
     return decisions.apply(comparison.items, marks, comparison.base_sha, comparison.head_sha)
 
 
+def _has_decided_filter(wanted: CompareFilterSet) -> bool:
+    return bool({"accepted", "rejected"}.intersection(wanted.decision))
+
+
 def _scoped_inputs(
     items: list[CompareItemData],
     hierarchy: CompareHierarchy,
@@ -776,11 +780,7 @@ def _scoped_inputs(
     overwrite: bool,
     comment: str | None = None,
 ) -> list[DecisionInput]:
-    if overwrite and not {"accepted", "rejected"}.intersection(wanted.decision):
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_CONTENT,
-            "Overwrite requires a decision filter including accepted or rejected",
-        )
+    overwrite = overwrite and _has_decided_filter(wanted)
     filters = _build_review_filters(wanted, hierarchy, undecided_default=True)
     return [
         DecisionInput(item.change_id, decision, None, comment)
@@ -1178,6 +1178,55 @@ async def _write_reparent(
     )
 
 
+def _bulk_overwrite_scope(
+    hierarchy: CompareHierarchy,
+    plan: DecisionPlan,
+    cascaded: DecisionPlan | None = None,
+) -> tuple[int, set[str]]:
+    """Count the original overwrites plus separately authorized cascade move members."""
+    move_overwrites = {
+        item.change_id: decision
+        for item in (cascaded or plan).closure
+        if item.change_id in hierarchy.move_changes
+        and (decision := current_decision(item)) is not None
+        and decision in ("accepted", "rejected")
+    }
+    return (
+        plan.will_overwrite + len(move_overwrites.keys() - plan.inputs.keys()),
+        set(move_overwrites.values()),
+    )
+
+
+def _require_cascade_overwrite(
+    filters: CompareFilterSet, overwrite: bool, cascade: DecisionCascade | None
+) -> None:
+    if (
+        overwrite
+        and not _has_decided_filter(filters)
+        and (cascade is None or not cascade.will_overwrite.accepted)
+    ):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "Overwrite requires a decided filter or a cascade that would overturn accepted marks",
+        )
+
+
+def _require_bulk_overwrite(
+    request: BulkDecisionRequest, will_overwrite: int, move_overwrites: set[str]
+) -> None:
+    if (
+        request.overwrite
+        and _has_decided_filter(request.filters)
+        and request.expected_count != will_overwrite
+        or move_overwrites
+        and (not request.overwrite or not move_overwrites.issubset(request.filters.decision))
+    ):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {"code": "count_mismatch", "will_overwrite": will_overwrite},
+        )
+
+
 async def _write_decision_plan(
     project_id: UUID,
     db: AsyncSession,
@@ -1189,6 +1238,28 @@ async def _write_decision_plan(
     direct: list[DecisionInput],
     plan: DecisionPlan,
 ) -> DecisionSetResponse:
+    hierarchy = comparison.hierarchy
+    summary = (
+        _cascade_summary(items, hierarchy, direct, plan)
+        if plan.orphans and request.orphan_policy == "reject_descendants"
+        else None
+    )
+    cascaded, cascade = summary if summary else (None, None)
+    if isinstance(request, BulkDecisionRequest):
+        _require_cascade_overwrite(request.filters, request.overwrite, cascade)
+
+    _require_orphan_policy(plan, request, items, hierarchy, direct)
+    will_overwrite = plan.will_overwrite
+    if isinstance(request, BulkDecisionRequest):
+        will_overwrite, move_overwrites = _bulk_overwrite_scope(hierarchy, plan, cascaded)
+        if cascade and cascade.will_overwrite.accepted and not request.overwrite:
+            # Ask for cascade confirmation before enforcing its move authorization.
+            _, move_overwrites = _bulk_overwrite_scope(hierarchy, plan)
+        _require_bulk_overwrite(request, will_overwrite, move_overwrites)
+        if not plan.inputs:
+            await db.commit()
+            return DecisionSetResponse(updated=0, closure_applied=0)
+
     direct_ids = {entry.change_id for entry in direct}
     if plan.orphans:
         policy = request.orphan_policy
@@ -1197,16 +1268,14 @@ async def _write_decision_plan(
                 project_id, db, git, user, request, comparison, items, plan, direct_ids
             )
         if policy == "reject_descendants":
-            summary = _cascade_summary(items, comparison.hierarchy, direct, plan)
-            if summary is None:
+            if cascaded is None or cascade is None:
                 raise _orphan_conflict(plan)
-            cascaded, cascade = summary
             if cascade.will_overwrite.accepted and not request.overwrite:
                 raise HTTPException(
                     status.HTTP_409_CONFLICT,
                     {
                         "code": "count_mismatch",
-                        "will_overwrite": plan.will_overwrite,
+                        "will_overwrite": will_overwrite,
                         "cascade": cascade.model_dump(),
                     },
                 )
@@ -1247,10 +1316,11 @@ async def preview_decisions(
     """Describe a decision's exact write scope and closure without storing marks."""
     comparison = await _decision_target(project_id, db, git, user, request)
     items = await _marked_items(db, project_id, request.base, request.head, comparison)
+    hierarchy = comparison.hierarchy
     if request.filters is not None:
         inputs = _scoped_inputs(
             items,
-            comparison.hierarchy,
+            hierarchy,
             request.filters,
             request.decision,
             overwrite=request.overwrite,
@@ -1259,20 +1329,22 @@ async def preview_decisions(
         inputs = [
             DecisionInput(change_id, request.decision) for change_id in request.change_ids or ()
         ]
-    plan = _decision_plan(items, comparison.hierarchy, inputs)
+    plan = _decision_plan(items, hierarchy, inputs)
+    summary = _cascade_summary(items, hierarchy, inputs, plan)
+    cascaded, cascade = summary if summary else (None, None)
+    will_overwrite = plan.will_overwrite
+    if request.filters is not None:
+        _require_cascade_overwrite(request.filters, request.overwrite, cascade)
+        will_overwrite, _ = _bulk_overwrite_scope(hierarchy, plan, cascaded)
     return DecisionPreviewResponse(
         will_change=len(plan.inputs),
-        will_overwrite=plan.will_overwrite,
+        will_overwrite=will_overwrite,
         closure=[_closure_mark(item) for item in [*plan.closure, *plan.preview_only]],
         reverses_rejections=[_closure_mark(item) for item in plan.reverses_rejections],
         overrides_acceptances=[_preview_mark(item) for item in plan.overrides_acceptances],
         multi_parent_entities=plan.multi_parent_entities,
         orphans=[DecisionOrphan.model_validate(orphan) for orphan in plan.orphans],
-        cascade=(
-            summary[1]
-            if (summary := _cascade_summary(items, comparison.hierarchy, inputs, plan))
-            else None
-        ),
+        cascade=cascade,
     )
 
 
@@ -1302,7 +1374,6 @@ async def set_decisions(
         await _require_current_refs(git, project_id, request.base, request.head, comparison)
         items = await _marked_items(db, project_id, request.base, request.head, comparison)
         plan = _decision_plan(items, comparison.hierarchy, inputs)
-        _require_orphan_policy(plan, request, items, comparison.hierarchy, inputs)
         return await _write_decision_plan(
             project_id, db, git, user, request, comparison, items, inputs, plan
         )
@@ -1334,26 +1405,6 @@ async def set_decisions_by_filter(
             comment=request.comment,
         )
         plan = _decision_plan(items, comparison.hierarchy, inputs)
-        _require_orphan_policy(plan, request, items, comparison.hierarchy, inputs)
-        move_overwrites = {
-            current_decision(item)
-            for item in plan.closure
-            if item.change_id in comparison.hierarchy.move_changes
-            and current_decision(item) in ("accepted", "rejected")
-        }
-        if (
-            request.overwrite
-            and request.expected_count != plan.will_overwrite
-            or move_overwrites
-            and (not request.overwrite or not move_overwrites.issubset(request.filters.decision))
-        ):
-            raise HTTPException(
-                status.HTTP_409_CONFLICT,
-                {"code": "count_mismatch", "will_overwrite": plan.will_overwrite},
-            )
-        if not plan.inputs:
-            await db.commit()
-            return DecisionSetResponse(updated=0, closure_applied=0)
         return await _write_decision_plan(
             project_id, db, git, user, request, comparison, items, inputs, plan
         )
